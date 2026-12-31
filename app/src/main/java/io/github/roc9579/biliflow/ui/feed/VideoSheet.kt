@@ -1012,7 +1012,7 @@ fun VideoSheet(
                     ) {
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(
                                     Brush.verticalGradient(
                                         listOf(Color.White.copy(alpha = 0.11f), Color.White.copy(alpha = 0.05f))
@@ -1021,9 +1021,9 @@ fun VideoSheet(
                                 .border(
                                     width = 0.6.dp,
                                     color = Color.White.copy(alpha = 0.10f),
-                                    shape = RoundedCornerShape(14.dp)
+                                    shape = RoundedCornerShape(12.dp)
                                 )
-                                .padding(2.dp),
+                                .padding(1.5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             listOf("2" to "最热", "0" to "最新").forEach { (key, label) ->
@@ -1031,10 +1031,10 @@ fun VideoSheet(
                                 Text(
                                     text = label,
                                     color = if (selected) CommentText else CommentMuted,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(10.dp))
                                         .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
                                         .clickable(
                                             interactionSource = remember { MutableInteractionSource() },
@@ -1045,7 +1045,7 @@ fun VideoSheet(
                                                 scope.launch { listState.scrollToItem(0) }
                                             }
                                         }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
                         }
