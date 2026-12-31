@@ -67,6 +67,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -215,8 +216,8 @@ private val CommentDivider = Color.White.copy(alpha = 0.07f)
 
 /**
  * 合并后的视频信息 / 评论底部面板（原视频详情面板 + 评论面板合一）：
- * - 顶部居中「简介 | 评论」双页签（15sp + 浅粉下划线，贴近顶部横杠），右侧关闭；评论排序胶囊另起一行放在页签下方；
- * - 面板与简介卡片采用 Liquid Glass 玻璃质感：半透暖粉深色渐变底 + 顶部高光描边 + 半透白渐变卡片；
+ * - 顶部居中「简介 | 评论」双页签（15sp，选中态用玻璃胶囊区分、无下划线，贴近顶部横杠），右侧关闭；评论排序胶囊另起一行放在页签下方；
+ * - 面板采用 Liquid Glass 玻璃质感：半透暖粉深色渐变底 + 顶部高光描边；简介内容直接铺在玻璃底上，只用留白与细分隔线分区，不再嵌套玻璃卡片；
  * - 面板支持向下拖拽（视频随面板一起下移）与向右横滑关闭，均带跟手位移、动量投射与弹簧回弹；
  * - 简介页签按 B 站视频详情编排，并以浅底圆角卡片分区：作者 / 标题 / 统计（发布时间精确到分钟、人头图标 + 在看人数、BV 号与转载声明）
  *   → 简介正文 + 小号紧凑标签 → 点赞 / 不喜欢 / 投币 / 收藏 / 分享 → 合集 / 选集 → 相关推荐；
@@ -889,15 +890,15 @@ fun VideoSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(28.dp)
+                            .height(32.dp)
                             .then(handleDragModifier)
                             .padding(horizontal = 12.dp)
                     ) {
-                        // 居中双页签：选中项柔白加粗 + 浅粉下划线，未选中粉灰；颜色过渡 240ms（UX_SPEC 元素进入 225–250ms）
+                        // 居中双页签：选中态用玻璃胶囊（半透渐变 + 高光边 + 浅粉染色）区分，无下划线；未选中粉灰
                         Row(
                             modifier = Modifier.align(Alignment.Center),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             VideoSheetTab.entries.forEach { item ->
                                 val selected = tab == item
@@ -906,41 +907,56 @@ fun VideoSheet(
                                     animationSpec = tween(240),
                                     label = "sheetTabColor"
                                 )
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                val pillShape = RoundedCornerShape(14.dp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(pillShape)
+                                        .then(
+                                            if (selected) {
+                                                Modifier
+                                                    .background(
+                                                        Brush.verticalGradient(
+                                                            listOf(
+                                                                BiliFlowTokens.BiliPink.copy(alpha = 0.30f),
+                                                                Color.White.copy(alpha = 0.10f)
+                                                            )
+                                                        )
+                                                    )
+                                                    .border(
+                                                        width = 0.8.dp,
+                                                        brush = Brush.verticalGradient(
+                                                            listOf(
+                                                                Color.White.copy(alpha = 0.40f),
+                                                                BiliFlowTokens.BiliPink.copy(alpha = 0.30f)
+                                                            )
+                                                        ),
+                                                        shape = pillShape
+                                                    )
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
                                         .clickable(
                                             interactionSource = remember { MutableInteractionSource() },
                                             indication = null
                                         ) { if (!selected) onTabChange(item) }
-                                        .padding(horizontal = 4.dp, vertical = 0.dp)
+                                        .padding(horizontal = 14.dp, vertical = 4.dp)
                                 ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = item.label,
-                                            color = labelColor,
-                                            fontSize = 15.sp,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                                        )
-                                        if (item == VideoSheetTab.Comments && headerCount > 0) {
-                                            Spacer(Modifier.width(3.dp))
-                                            Text(
-                                                text = formatCommentCount(headerCount),
-                                                color = CommentMuted,
-                                                fontSize = 11.sp
-                                            )
-                                        }
-                                    }
-                                    Spacer(Modifier.height(2.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .size(width = 16.dp, height = 2.dp)
-                                            .clip(RoundedCornerShape(1.dp))
-                                            .background(
-                                                if (selected) BiliFlowTokens.BiliPink else Color.Transparent
-                                            )
+                                    Text(
+                                        text = item.label,
+                                        color = labelColor,
+                                        fontSize = 15.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                                     )
+                                    if (item == VideoSheetTab.Comments && headerCount > 0) {
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = formatCommentCount(headerCount),
+                                            color = if (selected) CommentText.copy(alpha = 0.72f) else CommentMuted,
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1768,7 +1784,7 @@ private fun VideoIntroContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 4.dp, end = 4.dp, top = 2.dp),
+                        .padding(start = 16.dp, end = 8.dp, top = 2.dp),
                     verticalAlignment = Alignment.Top
                 ) {
                     Text(
@@ -1805,10 +1821,11 @@ private fun VideoIntroContent(
         if (intro.desc.isNotEmpty() || intro.tags.isNotEmpty()) {
             item(key = "intro_desc") {
                 IntroCard {
+                    HorizontalDivider(color = CommentDivider, modifier = Modifier.padding(horizontal = 16.dp))
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = 8.dp)
+                            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp)
                     ) {
                         if (intro.desc.isNotEmpty()) {
                             Text(
@@ -1831,11 +1848,6 @@ private fun VideoIntroContent(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(Color.White.copy(alpha = 0.08f))
-                                            .border(
-                                                width = 0.5.dp,
-                                                color = Color.White.copy(alpha = 0.07f),
-                                                shape = RoundedCornerShape(6.dp)
-                                            )
                                             .padding(horizontal = 9.dp, vertical = 4.dp)
                                     ) {
                                         Text(text = tag, color = CommentMuted, fontSize = 11.sp, maxLines = 1)
@@ -1850,8 +1862,9 @@ private fun VideoIntroContent(
         // 分区三：功能按钮行（点赞 / 不喜欢 / 投币 / 收藏 / 分享，激活态用浅粉强调色）
         item(key = "intro_actions") {
             IntroCard {
+                HorizontalDivider(color = CommentDivider, modifier = Modifier.padding(horizontal = 16.dp))
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IntroActionItem(
@@ -1898,6 +1911,7 @@ private fun VideoIntroContent(
         if (hasSeason || hasParts) {
             item(key = "intro_collection") {
                 IntroCard {
+                    HorizontalDivider(color = CommentDivider, modifier = Modifier.padding(horizontal = 16.dp))
                     IntroCollectionBlock(
                         video = video,
                         intro = intro,
@@ -1911,10 +1925,11 @@ private fun VideoIntroContent(
         // 分区五：相关推荐（标题前浅粉小竖条作分区标识）
         if (intro.related.isNotEmpty()) {
             item(key = "intro_related_header") {
+                HorizontalDivider(color = CommentDivider, modifier = Modifier.padding(horizontal = 16.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
@@ -1939,34 +1954,14 @@ private fun VideoIntroContent(
     }
 }
 
-/** 简介页分区卡片：浅底圆角容器，用留白与卡片边界替代整宽分隔线做简洁分区。 */
+/** 简介页分区容器：直接铺在面板玻璃底上，只用留白与细分隔线分区，不再套独立玻璃框。 */
 @Composable
 private fun IntroCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(14.dp)
     Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 2.dp)
-            .clip(shape)
-            // 玻璃卡片：半透白渐变 + 顶部高光边，与面板玻璃底融合
-            .background(
-                Brush.verticalGradient(
-                    colorStops = arrayOf(
-                        0.0f to Color.White.copy(alpha = 0.105f),
-                        1.0f to Color.White.copy(alpha = 0.035f)
-                    )
-                )
-            )
-            .border(
-                width = 0.7.dp,
-                brush = Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.18f), Color.White.copy(alpha = 0.035f))
-                ),
-                shape = shape
-            ),
+        modifier = modifier.fillMaxWidth(),
         content = content
     )
 }
@@ -1974,7 +1969,7 @@ private fun IntroCard(
 /** 视频统计信息区：播放 / 弹幕 / 发布时间（精确到分钟）/ 人头图标 + 在看人数，下行 BV 号与转载声明。 */
 @Composable
 private fun IntroMetaBlock(video: VideoItem, intro: VideoIntroData) {
-    Column(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 2.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 2.dp)) {
         // 第一行：播放 / 弹幕 / 发布时间 / 实时在看（窄屏自动换行）
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2050,7 +2045,7 @@ private fun IntroAuthorRow(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onOpenAuthor() }
-            .padding(horizontal = 4.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -2282,7 +2277,7 @@ private fun IntroCollectionBlock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 2.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -2307,7 +2302,7 @@ private fun IntroCollectionBlock(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) { expanded = !expanded }
-                .padding(horizontal = 4.dp, vertical = 9.dp),
+                .padding(horizontal = 16.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -2373,7 +2368,7 @@ private fun IntroCollectionRow(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onClick() }
-            .padding(horizontal = 4.dp, vertical = 9.dp),
+            .padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
