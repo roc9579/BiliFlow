@@ -29,7 +29,7 @@
 6. `VerticalPager` 设置 `beyondBoundsPageCount = 1`，并预取下一页 `playUrl`。
 7. `onDestroy` 是 Player 与 MediaSession 的唯一释放点，避免解码器泄漏。
 
-> **落地说明（v0.28.0，取代 v0.19.0 的单实例说明与 v0.27.0 三槽位说明）**：中高端 5 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留 / 2 来源待命）由 App 级单例 `PlayerController` 持有，`player` / `previewPlayer` 是按角色索引计算的只读属性；`PlaybackService`（`MediaSessionService`）监听 `controller.mainSlot`，角色互换后把媒体会话改绑到新的主播放器（只重建会话、绝不重建播放器）。中端 / 高端 `previewSlots = 2`、`standbySlots = 2`（`maxActivePlayers` = MID 6 / HIGH 7），低端均为 0（只用主槽位，行为与旧的单播放器一致）。另有按设备分级懒创建的无 Surface 静音预载播放器只负责把后续视频开头写入共享磁盘缓存（见 §3）；启动预取还会把其它来源首条开头字节预热进同一磁盘缓存并解码到两个来源待命槽位（不新建播放器），切源时直接角色互换。
+> **落地说明（v0.29.0，取代 v0.19.0 的单实例说明与 v0.27.0 三槽位说明）**：中高端 5 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留 / 2 来源待命）由 App 级单例 `PlayerController` 持有，`player` / `previewPlayer` 是按角色索引计算的只读属性；`PlaybackService`（`MediaSessionService`）监听 `controller.mainSlot`，角色互换后把媒体会话改绑到新的主播放器（只重建会话、绝不重建播放器）。中端 / 高端 `previewSlots = 2`、`standbySlots = 2`（`maxActivePlayers` = MID 6 / HIGH 6，HIGH 档预载 1 路：5 路常驻槽位已占满解码器，2 路预载会挤慢预览与动画），低端均为 0（只用主槽位，行为与旧的单播放器一致）。另有按设备分级懒创建的无 Surface 静音预载播放器只负责把后续视频开头写入共享磁盘缓存（见 §3）；启动预取还会把其它来源首条开头字节预热进同一磁盘缓存并解码到两个来源待命槽位（不新建播放器，且在主播放首帧渲染完成后错峰串行加载），切源时直接角色互换；互换只允许升级 `STATE_READY` 且已出首帧的槽位，URL 过期导致待命槽位不可用时在原槽位重载（`reloadStandby`）后就绪即互换，不走主槽位全量重载。
 
 ---
 

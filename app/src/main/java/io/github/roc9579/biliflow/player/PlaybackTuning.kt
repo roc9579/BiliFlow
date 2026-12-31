@@ -175,7 +175,9 @@ object DeviceTuning {
                 tier = tier,
                 memoryClassMb = memoryClassMb,
                 lowRamDevice = lowRamDevice,
-                preloadSlots = 2,
+                // 高端同样只留 1 路预载：主 + 预览 + 保留 + 2 来源待命已占 5 路解码器，
+                // 2 路预载会把并发解码推到 7 路，1440p 高分屏上预览解码被挤慢、动画掉帧（8gen3 实测）
+                preloadSlots = 1,
                 previewSlots = 2,
                 standbySlots = 2,
                 preloadMinBufferMs = 12_000,

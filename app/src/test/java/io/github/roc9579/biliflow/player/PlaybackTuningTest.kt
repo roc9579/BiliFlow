@@ -80,12 +80,13 @@ class PlaybackTuningTest {
     }
 
     @Test
-    fun `high tier keeps two preload slots and quarter-res capture`() {
+    fun `high tier keeps one preload slot standby slots and quarter-res capture`() {
         val tuning = DeviceTuning.buildTuning(DeviceTier.HIGH, 512, false, 2400)
-        assertEquals(2, tuning.preloadSlots)
+        // 主 + 预览 + 保留 + 2 来源待命已占 5 路解码器：预载只留 1 路，避免 7 路并发解码挤掉动画帧
+        assertEquals(1, tuning.preloadSlots)
         assertEquals(2, tuning.previewSlots)
         assertEquals(2, tuning.standbySlots)
-        assertEquals(7, tuning.maxActivePlayers)
+        assertEquals(6, tuning.maxActivePlayers)
         // 冻结帧统一 1/4 下采样（≤1/4 约束），不再按 1/2 读回
         assertEquals(4, tuning.freezeFrameDivisor)
         assertTrue(tuning.softBlurEnabled)

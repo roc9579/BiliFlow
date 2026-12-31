@@ -901,6 +901,9 @@ class PlayerController(
         val pv = slotPlayers[pvSlot]
         val videoId = slotVideoIds[pvSlot] ?: return false
         if (pv.playbackState == Player.STATE_IDLE || pv.playerError != null) return false
+        // 未就绪（还在 BUFFERING / 解码中）的槽位不允许升级为主画面：互换成功的前提是
+        // 该槽位已经渲染出真实画面，否则互换后主画面是黑帧，比走占位更差
+        if (pv.playbackState != Player.STATE_READY) return false
         val oldSlot = mainSlotIndex
         val old = slotPlayers[oldSlot]
         val oldReserve = reserveSlotIndex
@@ -930,6 +933,8 @@ class PlayerController(
         val rs = slotPlayers[rsSlot]
         val videoId = slotVideoIds[rsSlot] ?: return false
         if (rs.playbackState == Player.STATE_IDLE || rs.playerError != null) return false
+        // 未就绪（BUFFERING / 解码中）不允许互换：互换后必须是已渲染的真实画面
+        if (rs.playbackState != Player.STATE_READY) return false
         val oldSlot = mainSlotIndex
         val old = slotPlayers[oldSlot]
 
@@ -1009,6 +1014,8 @@ class PlayerController(
             )
             return false
         }
+        // 未就绪（BUFFERING / 解码中）不允许互换：升级后的主画面必须已是真实视频帧
+        if (p.playbackState != Player.STATE_READY) return false
         val oldSlot = mainSlotIndex
         val old = slotPlayers[oldSlot]
         mainSlotIndex = slot
@@ -1016,6 +1023,35 @@ class PlayerController(
         runCatching { old.pause() }
         applyPromotedMain(slot, videoId, play, fromRole = "standby")
         return true
+    }
+
+    /**
+     * 待命槽位原地重载：该槽位仍登记着目标视频但播放器已不可用（CDN 签名 URL 过期 → IDLE / 出错）时，
+     * 用新解析的流在**同一个槽位**上重新加载，而不是把预览槽位卷进来或整个回退主槽位重载。
+     * 修复 v0.28.0 的切源慢路径：previewStreams 会因「任意槽位已持有该视频」直接跳过，
+     * 导致死待命槽位既不能互换也挡住了预览接管，最终只能走主槽位全量重载（2-3s）。
+     * @return 是否受理（槽位合法且原本登记的就是这个视频）
+     */
+    fun reloadStandby(
+        slot: Int,
+        videoId: String,
+        streams: PlayStreams,
+        cacheKey: String,
+        title: String = "",
+        author: String = "",
+        startPositionMs: Long = 0L
+    ): Boolean {
+        if (tuning.standbySlots <= 0 || slot !in standbySlots()) return false
+        if (slotVideoIds[slot] != videoId) return false
+        val stale = slotPlayers[slot]
+        Log.w(
+            TAG,
+            "standby RELOAD slot=$slot video=$videoId state=${stale.playbackState} " +
+                "err=${stale.playerError?.errorCodeName} frames=${slotFirstFrame[slot]}"
+        )
+        clearSlot(slot)
+        loadStandby(slot, videoId, streams, cacheKey, title, author, startPositionMs)
+        return slotVideoIds[slot] == videoId
     }
 
     /** 切源时清掉旧来源的上下页预览 / 保留槽位，把解码资源留给三个来源卡片与新来源预览 */

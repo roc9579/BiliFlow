@@ -296,6 +296,10 @@ fun FeedScreen(
     var transitionFromSource by remember { mutableStateOf<FeedSource?>(null) }
     /** 切回卡片时若离开前处于暂停态，本次加载完成后保持暂停，不擅自开始播放 */
     var pauseAfterCardRestore by remember { mutableStateOf(false) }
+    /** 切源 MISS 回退任务：死待命槽位原地重载并互换的异步流程，主加载 effect 会等它完成再决定全量重载 */
+    var sourceReloadJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    /** 待命槽位错峰加载锁：两个来源的预解码串行排队，避免冷启动解码风暴挤掉动画帧 */
+    val standbyLoadGate = remember { kotlinx.coroutines.sync.Mutex() }
     /** 可观测：来源卡片快照命中 / 未命中次数（切源日志与首帧日志打印，便于改前改后对比） */
     var cardHitCount by remember { mutableIntStateOf(0) }
     var cardMissCount by remember { mutableIntStateOf(0) }
@@ -810,22 +814,33 @@ fun FeedScreen(
                                                 )
                                                 val grabbedFrame = grabFirstFrame(first, streams) ?: firstFrames[first.id]
                                                 // 常驻待命槽位：把另外两张来源卡片的当前视频预解码到首帧并静音暂停，
-                                                // 切到该来源时直接将已渲染 TextureView 升为主播放，无占位 / 无重载
-                                                val standby = controller.standbySlots()
-                                                    .firstOrNull { controller.videoIdInSlot(it) == null }
-                                                if (standby != null) {
-                                                    sourceSlotMap[other] = standby
-                                                    controller.loadStandby(
-                                                        slot = standby,
-                                                        videoId = first.id,
-                                                        streams = streams,
-                                                        cacheKey = cacheKey,
-                                                        title = first.title,
-                                                        author = "@${first.author}",
-                                                        startPositionMs = settings.savedProgress(first.bvid)
-                                                            .takeIf { it > 5_000L && (first.durationSec <= 0 || it < first.durationSec * 900L) }
-                                                            ?: 0L
-                                                    )
+                                                // 切到该来源时直接将已渲染 TextureView 升为主播放，无占位 / 无重载。
+                                                // 错峰：等主播放首帧渲染完成后再串行加载（间隔 500ms），
+                                                // 避免冷启动「主播放 + 2 待命 + 预载」同时抢解码器把动画挤掉帧
+                                                withTimeoutOrNull(8_000L) {
+                                                    controller.firstFrameRendered.first { it }
+                                                }
+                                                standbyLoadGate.lock()
+                                                try {
+                                                    val standby = controller.standbySlots()
+                                                        .firstOrNull { controller.videoIdInSlot(it) == null }
+                                                    if (standby != null) {
+                                                        sourceSlotMap[other] = standby
+                                                        controller.loadStandby(
+                                                            slot = standby,
+                                                            videoId = first.id,
+                                                            streams = streams,
+                                                            cacheKey = cacheKey,
+                                                            title = first.title,
+                                                            author = "@${first.author}",
+                                                            startPositionMs = settings.savedProgress(first.bvid)
+                                                                .takeIf { it > 5_000L && (first.durationSec <= 0 || it < first.durationSec * 900L) }
+                                                                ?: 0L
+                                                        )
+                                                        delay(500L)
+                                                    }
+                                                } finally {
+                                                    standbyLoadGate.unlock()
                                                 }
                                                 sourceCards.putIfAbsent(
                                                     other,
@@ -841,7 +856,7 @@ fun FeedScreen(
                                                         frame = grabbedFrame
                                                     )
                                                 )
-                                                Log.d(TAG_PERF, "prefetch source=${other.label} first=${first.id} standby=$standby")
+                                                Log.d(TAG_PERF, "prefetch source=${other.label} first=${first.id}")
                                             }
                                         }
                                     }
@@ -991,42 +1006,76 @@ fun FeedScreen(
                                 "standby=${controller.standbySlots().map { controller.videoIdInSlot(it) }} " +
                                 "frames=$slotFrames players=${controller.activePlayerCount()}"
                         )
-                        // 回退路径：目标尚未在常驻槽位（冷启动 / 低端机 / 首次进入该来源）→
-                        // 立刻交给预览槽位预解码，主层随后从预览接管，不等整页替换
-                        val remembered = prefetchCache[targetVideo.id] ?: mem?.streams
-                        if (remembered != null) {
-                            controller.previewStreams(
-                                videoId = targetVideo.id,
-                                streams = remembered,
-                                cacheKey = streamCacheKey(targetVideo, remembered),
-                                title = targetVideo.title,
-                                author = "@${targetVideo.author}",
-                                startPositionMs = resumeMs
-                            )
-                        } else {
-                            scope.launch {
-                                try {
-                                    vm.playUrl(targetVideo, 0L, settings.defaultQuality)?.let { streams ->
-                                        prefetchCache = (prefetchCache + (targetVideo.id to streams))
-                                            .toList().takeLast(16).toMap()
-                                        streams.aspectRatio.takeIf { it > 0f }?.let { knownAspects[targetVideo.id] = it }
-                                        if (!controller.holdsVideo(targetVideo.id)) {
-                                            controller.previewStreams(
-                                                videoId = targetVideo.id,
-                                                streams = streams,
-                                                cacheKey = streamCacheKey(targetVideo, streams),
-                                                title = targetVideo.title,
-                                                author = "@${targetVideo.author}",
-                                                startPositionMs = resumeMs
-                                            )
+                        controller.pauseMainForSwitch(keepVideoId = targetVideo.id)
+                        // 回退路径：目标尚未就绪（待命槽位 URL 过期被拒 / 冷启动 / 低端机 / 首次进入该来源）。
+                        // v0.29 修复 2-3s 慢路径：previewStreams 会因「槽位已持有该视频」跳过死待命槽位，
+                        // 导致整个切换掉进主槽位全量重载。现在解析新流后先尝试在原待命槽位原地重载，
+                        // READY + 首帧一出立即互换——主画面全程保持不动；失败才交给预览槽位接管。
+                        sourceReloadJob?.cancel()
+                        sourceReloadJob = scope.launch {
+                            val streams = prefetchCache[targetVideo.id] ?: mem?.streams ?: runCatching {
+                                vm.playUrl(targetVideo, 0L, settings.defaultQuality)
+                            }.getOrNull()
+                            if (streams != null) {
+                                prefetchCache = (prefetchCache + (targetVideo.id to streams))
+                                    .toList().takeLast(16).toMap()
+                                streams.aspectRatio.takeIf { it > 0f }?.let { knownAspects[targetVideo.id] = it }
+                                val deadStandby = controller.standbySlots()
+                                    .firstOrNull { controller.videoIdInSlot(it) == targetVideo.id }
+                                if (deadStandby != null) {
+                                    controller.reloadStandby(
+                                        slot = deadStandby,
+                                        videoId = targetVideo.id,
+                                        streams = streams,
+                                        cacheKey = streamCacheKey(targetVideo, streams),
+                                        title = targetVideo.title,
+                                        author = "@${targetVideo.author}",
+                                        startPositionMs = resumeMs
+                                    )
+                                    // 等该槽位就绪出首帧（最多 4s），就绪即互换，不经历主槽位重载
+                                    val ready = withTimeoutOrNull(4_000L) {
+                                        controller.slotFrames.first { it[deadStandby] }
+                                    } != null
+                                    if (ready && controller.promoteStandbyToMain(deadStandby, play = !keepPaused)) {
+                                        sourceSlotMap[source] = controller.currentMainSlot
+                                        loadedPlaybackKey = "${targetVideo.id}_0"
+                                        playbackVideoId = targetVideo.id
+                                        qualityOptions = streams.qualities
+                                        currentQn = streams.currentQn
+                                        streams.aspectRatio.takeIf { it > 0f }?.let { aspect ->
+                                            knownAspects[targetVideo.id] = aspect
+                                            layoutAspect = aspect
                                         }
+                                        playbackMemory[targetVideo.id] = PlaybackMemory(
+                                            streams = streams,
+                                            positionMs = controller.player.currentPosition,
+                                            qualityQn = qualityQn,
+                                            currentQn = streams.currentQn
+                                        )
+                                        controller.clearAuxiliarySlots()
+                                        Log.d(
+                                            TAG_PERF,
+                                            "sourceReload promote source=${source.label} video=${targetVideo.id} " +
+                                                "slot=$deadStandby pos=${controller.player.currentPosition} " +
+                                                "players=${controller.activePlayerCount()}"
+                                        )
+                                        return@launch
                                     }
-                                } catch (_: Exception) {
-                                    // 解析失败由主层正式加载流程重试
+                                }
+                                // 槽位重载不可用：交给预览槽位预解码，主加载 effect 随后从预览接管
+                                if (!controller.holdsVideo(targetVideo.id)) {
+                                    controller.previewStreams(
+                                        videoId = targetVideo.id,
+                                        streams = streams,
+                                        cacheKey = streamCacheKey(targetVideo, streams),
+                                        title = targetVideo.title,
+                                        author = "@${targetVideo.author}",
+                                        startPositionMs = resumeMs
+                                    )
                                 }
                             }
+                            // 解析失败由主层正式加载流程重试
                         }
-                        controller.pauseMainForSwitch(keepVideoId = targetVideo.id)
                     }
                 }
                 // 旧页画面帧全程异步回填（不阻塞切源动画与角色互换）：底图先用已知的最近真实帧，
@@ -1435,6 +1484,13 @@ fun FeedScreen(
                         "players=${controller.activePlayerCount()} tier=${controller.tuning.tier.label}"
                 )
                 return@LaunchedEffect
+            }
+            // 目标槽位可能正在原地重载（待命槽位 URL 过期 → sourceReloadJob 重载中）：
+            // 等重载任务完成互换后再决定，绝不与它抢跑全量重载
+            val reloadJob = sourceReloadJob
+            if (reloadJob != null && reloadJob.isActive) {
+                withTimeoutOrNull(4_500L) { reloadJob.join() }
+                if (loadedPlaybackKey == playbackKey) return@LaunchedEffect
             }
         }
         // 先撤下首帧标记再改 playbackVideoId：避免「新视频 id + 旧 firstFrameReady=true」的瞬时组合提前撤掉占位
@@ -2301,11 +2357,19 @@ fun FeedScreen(
                                             size.height
                                     else -> 0f
                                 }
-                                // 主角色恒为不透明（未就绪时由占位 / 旧页底图兜底）；预览 / 待命角色首帧就绪前透明；保留角色恒隐藏
-                                alpha = when {
-                                    isMainRole -> 1f
-                                    (isPreviewRole || isStandbyRole) && slotReady -> 1f
-                                    else -> 0f
+                                // 主角色恒为不透明（未就绪时由占位 / 旧页底图兜底）；预览角色首帧就绪前透明；
+                                // 待命角色仅过渡期间可见；保留角色恒隐藏。
+                                // transitionActive 必须在 layer lambda 内计算：动画期间每帧只更新图层属性，
+                                // 不触发重组（composition 里读 feedEnter.value 会把动画变成逐帧重组风暴）
+                                alpha = run {
+                                    val transitionActive = feedSwitching || feedEnter.value > 0.001f ||
+                                        sourceDragTarget != null || kotlin.math.abs(sourceDragPx) > 0.5f
+                                    when {
+                                        isMainRole -> 1f
+                                        isPreviewRole && slotReady -> 1f
+                                        isStandbyRole && slotReady && transitionActive -> 1f
+                                        else -> 0f
+                                    }
                                 }
                             }
                             .then(
