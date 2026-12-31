@@ -776,17 +776,12 @@ fun FeedScreen(
     var autoPlayNext by remember { mutableStateOf(settings.autoPlayNext) }
     // 当前视频的背景音乐（来自官方 tag 接口的 bgm 标签），无则为 null
     var currentBgm by remember { mutableStateOf<String?>(null) }
-    // 评论区展开进度：0 正常全屏播放，1 视频缩小上移、交互控件淡出，露出下方评论区
-    val commentFractionState = animateFloatAsState(
-        targetValue = if (showComments) 1f else 0f,
+    // 合并面板（简介 / 评论双页签）共用一条展开进度：0 正常全屏播放，1 视频上挤、交互控件淡出、面板展开。
+    // 进度只取决于面板是否可见，切换页签不会改变目标值，视频区域因此保持不动，只刷新面板内容。
+    val sheetFractionState = animateFloatAsState(
+        targetValue = if (showComments || captionExpanded) 1f else 0f,
         animationSpec = IosMotion.SheetSpring,
-        label = "commentVideoShrink"
-    )
-    // 视频详情面板展开进度：与评论区共用同一条弹簧，视频上挤 / 控件淡出节奏完全一致
-    val detailFractionState = animateFloatAsState(
-        targetValue = if (captionExpanded) 1f else 0f,
-        animationSpec = IosMotion.SheetSpring,
-        label = "detailVideoShrink"
+        label = "sheetVideoShrink"
     )
     // iOS 式页面层级视差：与全屏页推入共用同一条弹簧曲线，保证同起同止、可中断重定向
     val pushFractionState = animateFloatAsState(
@@ -817,8 +812,7 @@ fun FeedScreen(
             !feedSwitching &&
                 pushFractionState.value < 0.002f &&
                 drawerFractionState.value < 0.002f &&
-                commentFractionState.value < 0.002f &&
-                detailFractionState.value < 0.002f &&
+                sheetFractionState.value < 0.002f &&
                 feedEnter.value < 0.002f &&
                 !pagerState.isScrollInProgress
         }
@@ -1519,10 +1513,8 @@ fun FeedScreen(
         // 与全屏页推入共用同一条弹簧曲线，保证页面位移与底层视差同起同止、可中断重定向
         val pushFraction by pushFractionState
         val drawerFraction by drawerFractionState
-        val commentFraction by commentFractionState
-        val detailFraction by detailFractionState
-        // 评论区与视频详情面板互斥，共用同一条视频上挤与控件淡出进度
-        val sheetFraction = maxOf(commentFraction, detailFraction)
+        // 合并面板共用同一条视频上挤与控件淡出进度（切换简介 / 评论页签时保持不变）
+        val sheetFraction by sheetFractionState
 
         // 当前视频按真实宽高比在屏幕内的 fit 尺寸：横屏占满宽度居中，竖屏尽量大且不拉伸
         val videoAspect = if (videoSize.width > 0 && videoSize.height > 0) {
