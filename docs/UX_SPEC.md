@@ -13,7 +13,7 @@
 | 播放器         | Media3 (ExoPlayer)，不自研内核、不接火山引擎 SDK                  |
 | 网络/图片/缓存/DI | Ktor 或 OkHttp / Coil / Room / Koin 或 Hilt            |
 | 后端（可选）      | Rust + axum + reqwest + tokio，双模式：公开数据直连、登录态/反代走 BFF |
-| 明确不用        | Flutter / RN、Rust 写 UI、多 Player 实例                   |
+| 明确不用        | Flutter / RN、Rust 写 UI、运行时重建 Player 实例或新增全屏可见 PlayerView（固定槽位角色互换除外） |
 
 视觉基调：暗色深灰蓝底 + B 站粉点缀，20–28dp 圆角、胶囊底栏、磨砂层（Haze）、Material Symbols Rounded / Phosphor Duotone 图标。
 
@@ -21,15 +21,15 @@
 
 ## 2. 架构硬约束（最高优先级，违反即不验收）
 
-1. **全屏只允许 1 个 `ExoPlayer` 实例和 1 个 `PlayerView`**，放在 `MediaSessionService` 中；Activity 通过 `MediaController` 绑定 UI。禁止在 Composable 内创建 Player、发网络请求、用局部 `remember` 存播放状态。
-2. 切页**只调用 `player.setMediaItem(...)`**，不重建 Player、不新建 PlayerView、不重复 `prepare` 整个实例。
+1. **播放器实例固定且运行期绝不重建**（v0.27.0 起取代原「唯一 ExoPlayer / 唯一 PlayerView」约束）：App 级 `PlayerController` 持有 3 个固定物理槽位（主播放 / 预览 = 下一张卡片 / 保留 = 上一张主卡片），每个槽位绑定一个常驻 `PlayerView`（`TextureView`），由 App 单例持有、与前台 `PlaybackService` 共用媒体会话。禁止在 Composable 内创建 Player、发网络请求、用局部 `remember` 存播放状态。
+2. 切页 / 切源优先**角色互换（零重载）**：待播视频已由预览槽位或保留槽位承载时，直接把它升级为主槽位（同一路 ExoPlayer 与已渲染首帧的 TextureView 直接成为主画面，不 `setMediaSource` / `prepare` / 重建视图）；旧主槽位静音暂停转为保留槽位，原保留槽位清空转为预览槽位。只有目标未被任何槽位承载（首次进入未预热来源 / 低端机禁用预览 / 槽位出错）时才回退到主槽位 `setMediaSource` 重新加载，且绝不新建 ExoPlayer 或 PlayerView。
 3. `playUrl` 在 ViewModel 内用 `Map<bvid_cid_qn, PlayStreams>` 缓存（key 含 bvid / cid / 清晰度），回滑同一视频不得再次请求；`prefetchPlayUrls()` 预取下一页地址。
 4. 所有交互状态外置到 `FeedViewModel`，用显式状态机 `Idle / Loading / Playing / Paused / Error`；Composable 只读状态、只发事件（`onTap` / `onDoubleTap` / `onLike` / `onPageChanged`）。
 5. 手势阈值与状态迁移写成**不依赖 Compose 的纯 Kotlin 类**，便于单测。
 6. `VerticalPager` 设置 `beyondBoundsPageCount = 1`，并预取下一页 `playUrl`。
 7. `onDestroy` 是 Player 与 MediaSession 的唯一释放点，避免解码器泄漏。
 
-> **落地说明（v0.19.0）**：实际实现中唯一 `ExoPlayer` 由 App 级单例 `PlayerController` 持有，并与前台 `PlaybackService`（`MediaSessionService`）共用同一实例，`FeedViewModel` 通过它换源而不重建 Player；这比「Activity 通过 `MediaController` 绑定」生命周期更长，可避免旋转 / 切后台产生第二个 Player。另有 2 路无 Surface 的静音预加载播放器只负责把后续视频开头写入共享磁盘缓存，不属于全屏可见 Player。
+> **落地说明（v0.27.0，取代 v0.19.0 的单实例说明）**：3 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留）由 App 级单例 `PlayerController` 持有，`player` / `previewPlayer` 是按角色索引计算的只读属性；`PlaybackService`（`MediaSessionService`）监听 `controller.mainSlot`，角色互换后把媒体会话改绑到新的主播放器（只重建会话、绝不重建播放器）。中端 / 高端启用预览与保留两个槽位（`PlaybackTuning.previewSlots = 2`），低端关闭（`previewSlots = 0`，只用主槽位，行为与旧的单播放器一致）。另有按设备分级懒创建的无 Surface 静音预载播放器只负责把后续视频开头写入共享磁盘缓存（见 §3）；启动预取还会把其它来源首条开头字节预热进同一磁盘缓存（不新建播放器）。
 
 ---
 
@@ -40,14 +40,14 @@
 | 抖音策略 | 含义                                                 | 本项目实现                                                                                                                                                   |
 | ---- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 预加载  | 播当前时提前下后续 3–5 条，单条约 800KB；缓冲 ≥15s 启动、<5s 停止，不抢当前带宽 | `DefaultPreloadManager` + `TargetPreloadStatusControl`：**下一条预载 5s、上一条 3s、隔两条只选轨、隔四条只 prepare**；动态流必须用 PreloadManager，不用只线性预载下一个的 `PreloadConfiguration` |
-| 预渲染  | 提前解码渲染下一视频，首帧当封面                                   | 安卓侧用模糊封面 + 首帧交叉淡入逼近，不预建第二个解码器                                                                                                                           |
+| 预渲染  | 提前解码渲染下一视频，首帧当封面                                   | 预览槽位独立静音播放器预解码「下一张卡片」首帧（首帧后暂停、拖过半页起播），切页 / 切源直接把该槽位升级为主播放器（角色互换，零重载，见 §2）；上一张主卡片留在保留槽位，翻回 / 切回刚离开的来源同样直接互换 |
 | 播放提前 | 手指抬起、下页将要露出时就起播，不等滑动停止 | 手指拖动跨过半页（`currentPage` 变化）即触发 `onPageChanged`，不等 `settledPage`；惯性阶段只认最终落定页，页面底图 / 占位仍以稳定页为准 |
 | 异步调用 | 切页播放器操作不阻塞主线程                                      | `setMediaItem` / `prepare` 由 Player 线程处理，不在 Composable 主线程同步执行                                                                                          |
 | 封面图  | 非黑首帧当封面，杜绝黑白屏                                      | B 站封面 Coil 加载 + 模糊背景层，首帧出后淡入                                                                                                                            |
 
 **关键**：`DefaultPreloadManager` 必须与 ExoPlayer 使用**同一个 Builder** 构建，才能共享底层组件。
 
-> **落地说明（v0.19.0）**：本项目未接入 `DefaultPreloadManager`，而是用 2 路独立无声 ExoPlayer + `SimpleCache`（LRU 256MB，按 `bvid_cid_qn` 稳定 key）把后续两条开头约 12s 写入共享磁盘缓存，主播放器换源时直接命中缓存起播；竖向滑动相邻页展示已预取的清晰封面 / 冻结帧（来源切换才用虚化占位），避免闪清晰大图。
+> **落地说明（v0.27.0）**：本项目未接入 `DefaultPreloadManager`，而是用按设备分级懒创建的无声预载 ExoPlayer + `SimpleCache`（LRU 256MB，按 `bvid_cid_qn` 稳定 key）把后续视频开头约 12s 写入共享磁盘缓存；3 槽位角色互换（主 / 预览 / 保留）让切页、翻回、切回刚离开的来源都零重载；启动时并行预取其它来源首屏、首条 playUrl、首条首帧级占位图，并把首条开头字节预热进磁盘缓存。竖向滑动相邻页展示预览槽位实时画面 / 冻结帧 / 首帧级占位，避免闪清晰大图。
 
 横屏中长视频：模糊封面/当前帧铺底 + 中间完整 16:9 画面（沉浸模式开关），不硬裁切；竖屏短视频直接填满。弹幕用 Compose `Canvas` 自绘时间轴引擎，不引老旧重库。
 
@@ -96,7 +96,7 @@ sealed interface PlayState {
 }
 
 class FeedViewModel(app: Application) : AndroidViewModel(app) {
-    // 步骤2：单例 Player 挂在 ViewModel，切页/切 Tab 都不重建
+    // 步骤2：播放器槽位由 App 级单例持有（示意），切页/切 Tab 都不重建实例
     // 恢复操作：onCleared 统一 release；黑屏或系统回收后重新 setMediaItem 当前页，勿新建实例
     val player = ExoPlayer.Builder(app).build().apply {
         repeatMode = Player.REPEAT_MODE_ONE
@@ -136,14 +136,15 @@ fun FeedScreen(vm: FeedViewModel) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        // 步骤6：全屏仅一个 PlayerView，Pager 翻页只换源不换视图
+        // 步骤6：PlayerView 按固定槽位常驻（v0.27.0：主 / 预览 / 保留三槽位绑定各自 PlayerView），
+        // Pager 翻页 / 切源优先角色互换，不换视图、不重建 Player
         // 恢复操作：若 attach 异常，先 detach 旧父布局再重新 attach，勿 new PlayerView
         AndroidView(
             factory = { ctx -> PlayerView(ctx).apply { useController = false; player = vm.player } },
             modifier = Modifier.fillMaxSize()
         )
 
-        // 步骤7：Pager 层只放透明手势区 + 右侧互动栏 + 信息，绝不放 PlayerView
+        // 步骤7：Pager 层只放透明手势区 + 右侧互动栏 + 信息，绝不放 PlayerView（播放层固定为槽位图层）
         VerticalPager(
             state = pager,
             beyondBoundsPageCount = 1,
@@ -153,7 +154,7 @@ fun FeedScreen(vm: FeedViewModel) {
 }
 ```
 
-> 实际落地时以 `MediaSessionService` 托管 Player + Activity 用 `MediaController` 绑定为准，上述骨架用于说明状态归属与唯一实例原则。
+> 实际落地时以 App 级单例 `PlayerController` 持有固定槽位（主 / 预览 / 保留，角色互换）、`PlaybackService` 托管 `MediaSession`（角色互换后改绑新主播放器）为准；上述骨架用于说明状态归属与「实例不重建」原则。
 
 ---
 
@@ -161,7 +162,7 @@ fun FeedScreen(vm: FeedViewModel) {
 
 - [ ] 连续滑 10 条视频：内存不持续上涨，不报 `MediaCodec` 泄漏
 - [ ] 回滑第 3 条：**不重新请求** `playUrl`，直接命中缓存起播
-- [ ] 切 Tab 再回播放页：Player 实例不变、不重新 `prepare`
+- [ ] 切 Tab 再回播放页 / 推荐 ↔ 热门 来回切：走角色互换（或回退重载），Player 实例不变、不新建 / 不重建 PlayerView、无整屏黑帧
 - [ ] 双击**不触发**单击暂停；快速连滑不串页播错视频
 - [ ] 弱网下先出模糊封面再出首帧，不长时间白屏
 - [ ] 手指抬起即切页起播，不等滑动完全停止
@@ -172,7 +173,7 @@ fun FeedScreen(vm: FeedViewModel) {
 ## 8. 给 AI 的协作约定
 
 - 每个步骤写清注释并控制篇幅，**恢复操作方法必须写进注释**。
-- 先自查是否真的只有 1 个 Player 实例、是否还有 Composable 内建 Player / 发请求，再交付**完整文件**，不要只给 diff 片段。
+- 先自查播放器实例是否固定（`PlayerController` 的槽位数组，运行期不新建 / 不重建）、是否还有 Composable 内建 Player / 发请求、切页 / 切源是否「角色互换优先」，再交付**完整文件**，不要只给 diff 片段。
 - 编译或运行报错时，贴出**完整报错日志**，不要猜着改。
 - 本轮只改指定文件，不「顺便美化 UI」、不重写整个 App。
 

@@ -18,10 +18,10 @@ app/src/main/java/io/github/roc9579/biliflow/
 │   └── remote/                  # BiliApiClient / BiliEndpoints / WbiSigner / BuvidProvider /
 │                                # CredentialStore / AccountSession / QrLoginClient / DanmakuXmlParser
 ├── player/
-│   ├── PlayerController.kt      # 唯一主 ExoPlayer、共享磁盘缓存、分级预载池与门控
+│   ├── PlayerController.kt      # 三槽位 ExoPlayer（主 / 预览 / 保留，角色互换零重载）、共享磁盘缓存与预热、分级预载池与门控
 │   ├── PlaybackTuning.kt        # 设备内存分级与降载策略（纯数据 + 纯函数）
 │   ├── PlaybackState.kt         # 播放状态机
-│   ├── PlaybackService.kt       # MediaSessionService 前台媒体会话
+│   ├── PlaybackService.kt       # MediaSessionService 前台媒体会话（角色互换后改绑新主播放器）
 │   ├── VideoPlayer.kt           # 常驻 PlayerView / TextureView
 │   └── VideoCoverLoader.kt      # 内置示例资源封面兜底
 └── ui/
@@ -39,7 +39,7 @@ app/src/main/java/io/github/roc9579/biliflow/
 
 ## 分层约定
 
-- UI 只依赖 `FeedRepository` 抽象与 `PlayerController` / `FeedViewModel`；播放状态与事件归属集中在 Activity 作用域 `FeedViewModel`，全屏唯一 `ExoPlayer` 由 App 级单例 `PlayerController` 持有（与前台 `PlaybackService` 共用）。
+- UI 只依赖 `FeedRepository` 抽象与 `PlayerController` / `FeedViewModel`；播放状态与事件归属集中在 Activity 作用域 `FeedViewModel`，3 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留）由 App 级单例 `PlayerController` 持有，切页 / 切源优先角色互换（零重载），`PlaybackService` 媒体会话随主槽位改绑；运行期不新建 / 不重建 Player 与 PlayerView。
 - 所有认证、签名与请求头细节集中在 `data/remote/`；新增公开接口登记在 `BiliEndpoints.kt`，新增偏好登记在 `SettingsStore.kt`。
 - 动效曲线统一在 `IosMotion`（弹簧物理 + iOS 缓动），配色统一在 `BiliFlowTokens`。
 - 手势阈值与状态迁移在纯 Kotlin 的 `GestureStateMachine`（不依赖 Compose，带单元测试）；设备分级与降载策略在 `PlaybackTuning.kt`（纯函数，带单元测试）。

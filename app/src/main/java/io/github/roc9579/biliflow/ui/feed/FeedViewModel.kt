@@ -65,7 +65,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
     val repository: FeedRepository by inject()
     val settings: SettingsStore by inject()
 
-    /** 唯一 ExoPlayer：Pager / 抽屉 / 搜索 / 画中画看到的始终是同一个实例。 */
+    /** 当前主播放器：双槽位角色互换模型下始终读到「此刻承担主播放」的那一路（实例随互换变化，永不重建）。 */
     val player: ExoPlayer get() = controller.player
 
     private val _state = MutableStateFlow<PlayState>(PlayState.Idle)
@@ -180,7 +180,8 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
                 "${cacheKeyPrefix}_${streams.currentQn}"
             } else {
                 "${video.bvid}_${if (partCid > 0L) partCid else video.cid}_${streams.currentQn}"
-            }
+            },
+            videoId = video.id
         )
         Log.d(
             TAG,

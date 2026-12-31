@@ -48,6 +48,8 @@ class PlaybackTuningTest {
     fun `low tier keeps at most one preload slot and releases it on scroll`() {
         val tuning = DeviceTuning.buildTuning(DeviceTier.LOW, 128, true, 2400)
         assertTrue(tuning.preloadSlots <= 1)
+        // 低端机不启用预览 / 保留槽位：只允许主槽位 + 预载路
+        assertEquals(0, tuning.previewSlots)
         assertEquals(2, tuning.maxActivePlayers)
         assertTrue(tuning.releasePreloadOnScroll)
         // 低端机跳过抓帧（读回耗时实测可达数十毫秒），保留 ≤1/4 下采样策略给需要时启用
@@ -67,7 +69,9 @@ class PlaybackTuningTest {
     fun `mid tier keeps one preload slot and quarter-res capture`() {
         val tuning = DeviceTuning.buildTuning(DeviceTier.MID, 256, false, 2400)
         assertEquals(1, tuning.preloadSlots)
-        assertEquals(2, tuning.maxActivePlayers)
+        // 中端启用预览 + 保留两个角色互换槽位（主 + 2 预览 + 1 预载）
+        assertEquals(2, tuning.previewSlots)
+        assertEquals(4, tuning.maxActivePlayers)
         assertEquals(4, tuning.freezeFrameDivisor)
         assertFalse(tuning.softBlurEnabled)
         assertTrue(tuning.coverTargetHeightPx <= 2400 / 3)
@@ -77,7 +81,8 @@ class PlaybackTuningTest {
     fun `high tier keeps two preload slots and quarter-res capture`() {
         val tuning = DeviceTuning.buildTuning(DeviceTier.HIGH, 512, false, 2400)
         assertEquals(2, tuning.preloadSlots)
-        assertEquals(3, tuning.maxActivePlayers)
+        assertEquals(2, tuning.previewSlots)
+        assertEquals(5, tuning.maxActivePlayers)
         // 冻结帧统一 1/4 下采样（≤1/4 约束），不再按 1/2 读回
         assertEquals(4, tuning.freezeFrameDivisor)
         assertTrue(tuning.softBlurEnabled)

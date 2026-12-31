@@ -50,28 +50,40 @@ data class PlaybackProgress(
 )
 
 /**
- * App 级全局单例 Player 容器：复用同一个 ExoPlayer，切页只换播放源，
- * 并通过 StateFlow 对外暴露显式播放状态与进度。
+ * App 级全局 Player 容器：通过 StateFlow 对外暴露显式播放状态与进度。
  *
  * M2 增加 DASH 音视频合并与 CDN 请求头（Referer / UA / Cookie），
  * 让真实 playurl 产出的分离流能在同一个播放器里正常播放。
  *
  * M15 增加共享磁盘媒体缓存（SimpleCache）与独立的不出声预加载播放器。
  *
- * v0.20.0 低端机降载（只动预载与可观测性，不动唯一主 Player 与 playUrl 归属）：
+ * v0.20.0 低端机降载（只动预载与可观测性，不动主 Player 与 playUrl 归属）：
  * - 预载 Player 不再在构造时一次性创建 3 个，而是按 [PlaybackTuning.preloadSlots] 懒创建，
  *   低端机最多 1 路；超过上限 / 关闭预载 / 取消预载时立即 release 多余实例。
- * - 滑动 / fling 期间暂停预载（低端直接释放预载 Player，使滑动中活跃 ExoPlayer 恒为 1），
- *   停稳后等主 Player 进入 READY 且前方缓冲达标（[PlaybackTuning.preloadMinBufferedAheadMs]）
- *   才重新启动预载，避免起播阶段与预载抢带宽 / 解码器。
+ * - 滑动 / fling 期间暂停预载（低端直接释放预载 Player），停稳后等主 Player 进入 READY 且
+ *   前方缓冲达标（[PlaybackTuning.preloadMinBufferedAheadMs]）才重新启动预载。
  * - 恢复操作：预载路失败、被系统回收或主 Player 接管同一缓存 key 时只 stop / release 预载槽位，
- *   绝不动唯一主 Player；后续空闲时按需重建预载路即可。
+ *   绝不动主 Player；后续空闲时按需重建预载路即可。
  *
  * v0.23.0 可观测与水位控制：
  * - 主播放器前方缓冲 ≥ [PlaybackTuning.preloadMinBufferedAheadMs] 才启动预载，
  *   运行中一旦 < [PlaybackTuning.preloadStopAheadMs] 立即停预载（preload PAUSE event=lowBuffer），
  *   水位恢复且空闲后自动重启；日志带 preloadStarts / preloadCancels / lowBufferStops 计数。
- * - activePlayerCount() 恒 ≤ [PlaybackTuning.maxActivePlayers]（唯一主 Player + 分级预载路）。
+ * - activePlayerCount() 恒 ≤ [PlaybackTuning.maxActivePlayers]（主槽位 + 分级预载路）。
+ *
+ * v0.27.0 三槽位「角色互换」（抖音级切源 / 切页，不再有唯一主 Player 锁死）：
+ * - 持有三个固定物理槽位 [slotPlayers]（各绑定一个常驻 PlayerView，运行期绝不新建 / 重建）：
+ *   「主播放」出画面 / 出声 / 绑定媒体会话与手势；「预览」静音预解码下一张卡片（首帧后暂停）；
+ *   「保留」是上一张主卡片（静音暂停、保留已解码画面与进度）。[player] / [previewPlayer] 等
+ *   都是按角色索引计算的只读属性，每次使用都读到当前角色。
+ * - 待播视频已由预览槽位或保留槽位承载时（切源首条 / 回访卡片 / 向前翻到下一张 / 翻回上一张 / 切回刚离开的来源），
+ *   [promotePreviewToMain] / [promoteReserveToMain]（统一入口 [promoteAnyToMain]）直接做角色互换：
+ *   同一路 ExoPlayer 连同已渲染首帧的 TextureView 直接成为主画面，不 setMediaSource、不 prepare、
+ *   不重建视图、不重绑 Surface —— 切页 / 来回切源零重载、进度与音轨连续。
+ * - 预览槽位升级时，旧主槽位静音暂停转为保留槽位，原保留槽位清空转为预览槽位；保留槽位升级时
+ *   与主槽位对调（预览槽位不动）—— 推荐 ↔ 热门、上一条 ↔ 下一条都可往复互换。
+ * - 恢复操作：目标槽位不存在 / 出错 / 处于 IDLE 时互换返回 false，界面回退到「主槽位 setMediaSource
+ *   重新加载」路径，绝不重建任何 ExoPlayer 实例；低端机（tuning.previewSlots = 0）只使用主槽位。
  */
 class PlayerController(
     context: Context,
@@ -103,7 +115,7 @@ class PlayerController(
 
     /**
      * 预加载专用播放器池：固定长度 2 的数组，按设备分级只懒创建前 [PlaybackTuning.preloadSlots] 个槽位。
-     * 低端机滑动时直接释放为 null，空闲后再懒创建；主播放器始终只有下面那一个。
+     * 低端机滑动时直接释放为 null，空闲后再懒创建；播放槽位始终只有下面 [slotPlayers] 这两个。
      */
     private val preloadPlayers = arrayOfNulls<ExoPlayer>(MAX_PRELOAD_SLOTS)
     private val preloadKeys = arrayOfNulls<String>(MAX_PRELOAD_SLOTS)
@@ -134,11 +146,63 @@ class PlayerController(
         private set
     /** 主 Player 当前承载的稳定缓存 key：预载门控会跳过它，避免把正在播的视频再预载一遍。 */
     private var currentMainKey = ""
+    /** 最近一次主播放 / 切档设置的倍速：角色互换后给新的主播放器恢复同一倍速 */
+    private var currentSpeed = 1f
 
-    val player: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
-        // 自动连播由 FeedScreen 在 Ended 时切到下一页；关闭时停在结束帧，不做单曲循环
-        repeatMode = Player.REPEAT_MODE_OFF
+    /**
+     * 三个固定物理播放器槽位：分别承担「主播放 / 预览（下一张卡片）/ 保留（上一张主卡片）」，角色通过
+     * [promoteAnyToMain] 互换。实例只在构造时创建一次，运行期绝不新建 / 重建 ExoPlayer；
+     * `repeatMode=OFF` 时自动连播由 FeedScreen 在 Ended 时切到下一页，关闭时停在结束帧，不做单曲循环。
+     */
+    private val slotPlayers: Array<ExoPlayer> = Array(SLOT_COUNT) { index ->
+        ExoPlayer.Builder(appContext).build().apply {
+            repeatMode = Player.REPEAT_MODE_OFF
+            // 初始槽位 0 为主播放（出声），槽位 1 / 2 为静音待命；角色互换时同步切换 volume
+            volume = if (index == 0) 1f else 0f
+        }
     }
+
+    /** 角色 → 物理槽位索引：主播放 / 预览（下一张卡片）/ 保留（上一张主卡片） */
+    private var mainSlotIndex = 0
+    private var previewSlotIndex = 1
+    private var reserveSlotIndex = 2
+    private val _mainSlot = MutableStateFlow(0)
+    /** 主播放槽位索引（0/1/2）：任何角色互换都会改变它；界面据此决定哪个槽位图层是主播放层 */
+    val mainSlot: StateFlow<Int> = _mainSlot.asStateFlow()
+    /** 不经过 State 的最新角色槽位（非 Composable 代码 / 图层计算直接读取） */
+    val currentMainSlot: Int get() = mainSlotIndex
+    val currentPreviewSlot: Int get() = previewSlotIndex
+    val currentReserveSlot: Int get() = reserveSlotIndex
+
+    /** 指定物理槽位的播放器实例：界面三个常驻图层固定绑定各自槽位，角色互换只改图层身份与变换 */
+    fun playerForSlot(slot: Int): ExoPlayer = slotPlayers[slot.coerceIn(0, SLOT_COUNT - 1)]
+
+    /** 槽位元数据：每个物理槽位当前承载的视频 id / 缓存键 / 流地址 / 流信息 / 首帧 / 尺寸 */
+    private val slotVideoIds = arrayOfNulls<String>(SLOT_COUNT)
+    private val slotKeys = Array(SLOT_COUNT) { "" }
+    private val slotUrls = Array(SLOT_COUNT) { "" }
+    private val slotStreams = arrayOfNulls<PlayStreams>(SLOT_COUNT)
+    private val slotFirstFrame = BooleanArray(SLOT_COUNT)
+    private val slotPauseOnFirstFrame = BooleanArray(SLOT_COUNT) { true }
+    private val slotVideoSizes: Array<VideoSize> = Array(SLOT_COUNT) { VideoSize.UNKNOWN }
+    /** 各槽位 prepare 起点（仅用于预览首帧分段耗时日志） */
+    private val slotLoadStartedAt = LongArray(SLOT_COUNT)
+
+    /** 主播放器：当前承担正式播放的物理实例（角色互换后指向另一路，必须每次经本属性读取） */
+    val player: ExoPlayer get() = slotPlayers[mainSlotIndex]
+
+    /** 预览播放器：当前承担相邻卡片预播的物理实例（静音） */
+    val previewPlayer: ExoPlayer get() = slotPlayers[previewSlotIndex]
+
+    /** 当前预览槽位 / 保留槽位索引 */
+    private val previewSlot: Int get() = previewSlotIndex
+    private val reserveSlot: Int get() = reserveSlotIndex
+
+    /** 主播放器当前承载的视频 id（未加载 / 本地示例为 null） */
+    val mainVideoId: String? get() = slotVideoIds[mainSlotIndex]
+
+    /** 主播放器当前承载的流信息（角色互换后界面据此更新清晰度等） */
+    val mainStreams: PlayStreams? get() = slotStreams[mainSlotIndex]
 
     /** 当前视频播完后是否自动切到下一条，由设置页控制。 */
     var autoPlayNext: Boolean = true
@@ -161,36 +225,18 @@ class PlayerController(
     private val _loadAspect = MutableStateFlow(0f)
     val loadAspect: StateFlow<Float> = _loadAspect.asStateFlow()
 
-    /**
-     * 相邻页预览播放器（第二路 ExoPlayer，静音、独立 TextureView）：常驻预播「下一张卡片」——
-     * 上下滑时下一页就是真实视频画面（抖音式双缓冲），落定后主播放器从预览进度无缝接管。
-     * 与主播放器共用同一磁盘缓存 key（[buildMediaSource]），预载过的字节直接命中，仅多一路解码。
-     */
-    val previewPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
-        volume = 0f
-        repeatMode = Player.REPEAT_MODE_OFF
-    }
-    /** 预览层当前承载的视频 id（null 表示未加载）；界面据此判断预览画面属于哪一页 */
-    var previewVideoId: String? = null
-        private set
-    private var previewKey: String = ""
-    /** 预览层在屏外时只预解码首帧（首帧渲染后自动暂停，停在第 0 帧）；滑过半页后才恢复播放 */
-    private var previewPauseOnFirstFrame = true
+    /** 预览槽位当前承载的视频 id（null 表示未加载）；界面据此判断预览画面属于哪一页 */
+    val previewVideoId: String? get() = slotVideoIds[previewSlot]
+
+    /** 预览槽位当前承载的稳定缓存键（界面用来避免对同一条视频重复发起预览加载） */
+    val previewKey: String get() = slotKeys[previewSlot]
+
+    /** 保留槽位（上一张主卡片）当前承载的视频 id / 缓存键：翻回 / 切回时可直接角色互换 */
+    val reserveVideoId: String? get() = slotVideoIds[reserveSlot]
+    val reserveKey: String get() = slotKeys[reserveSlot]
+
     private val _previewFirstFrame = MutableStateFlow(false)
     val previewFirstFrameRendered: StateFlow<Boolean> = _previewFirstFrame.asStateFlow()
-    private val previewListener = object : Player.Listener {
-        override fun onRenderedFirstFrame() {
-            _previewFirstFrame.value = true
-            Log.d(TAG, "preview firstFrame key=$previewKey pos=${previewPlayer.currentPosition}")
-            if (previewPauseOnFirstFrame) {
-                previewPauseOnFirstFrame = false
-                runCatching { previewPlayer.pause() }
-            }
-        }
-        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-            Log.w(TAG, "preview playerError key=$previewKey code=${error.errorCodeName}: ${error.message}")
-        }
-    }
 
     /**
      * 本次加载是否已有可展示的画面。切条时先置 false，界面据此用封面占位盖在播放层之上；
@@ -203,8 +249,25 @@ class PlayerController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var tickerJob: Job? = null
 
-    private val listener = object : Player.Listener {
+    /**
+     * 每个槽位独立监听：只有「当前主槽位」的事件才驱动对外的播放状态 / 进度 / 首帧 / 尺寸，
+     * 预览槽位只关心自己的首帧（用于暂停 / 界面显隐）与错误日志。
+     */
+    private inner class SlotListener(private val slot: Int) : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (slot != mainSlotIndex) {
+                // 预览槽位分段耗时：prepare → READY 用来区分网络 / 解复用 与 解码渲染
+                if (slot == previewSlotIndex && playbackState == Player.STATE_READY &&
+                    slotLoadStartedAt[slot] > 0L
+                ) {
+                    Log.d(
+                        TAG,
+                        "preview READY key=${slotKeys[slot]} costMs=${SystemClock.uptimeMillis() - slotLoadStartedAt[slot]} " +
+                            "pos=${slotPlayers[slot].currentPosition}"
+                    )
+                }
+                return
+            }
             syncState()
             syncProgress()
             // 主播放器缓冲就绪后立刻尝试启动挂起的预载（仍需满足前方缓冲阈值）
@@ -212,62 +275,78 @@ class PlayerController(
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (slot != mainSlotIndex) return
             syncState()
             syncProgress()
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
+            slotVideoSizes[slot] = videoSize
+            if (slot != mainSlotIndex) return
             _videoSize.value = videoSize
-            _loadAspect.value = if (videoSize.width > 0 && videoSize.height > 0) {
-                (videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
-                    .coerceIn(0.3f, 4f)
-            } else {
-                0f
-            }
+            _loadAspect.value = aspectOf(videoSize)
         }
 
         // 只有真正把首帧渲染到当前 Surface 之后才撤下占位，并记录「切页 → 首帧」耗时用于真机对比
         override fun onRenderedFirstFrame() {
-            val first = !_firstFrameRendered.value
-            _firstFrameRendered.value = true
-            if (first) {
-                val costMs = if (loadStartedAtMs > 0L) {
-                    SystemClock.uptimeMillis() - loadStartedAtMs
-                } else {
-                    -1L
+            val first = !slotFirstFrame[slot]
+            slotFirstFrame[slot] = true
+            if (slot == mainSlotIndex) {
+                _firstFrameRendered.value = true
+                if (first) {
+                    val costMs = if (loadStartedAtMs > 0L) {
+                        SystemClock.uptimeMillis() - loadStartedAtMs
+                    } else {
+                        -1L
+                    }
+                    Log.d(
+                        TAG,
+                        "firstFrame key=$loadLabel costMs=$costMs tier=${tuning.tier.label} " +
+                            "players=${activePlayerCount()} preloadRunning=${preloadRunningCount()} " +
+                            "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount"
+                    )
+                    loadStartedAtMs = 0L
                 }
-                Log.d(
-                    TAG,
-                    "firstFrame key=$loadLabel costMs=$costMs tier=${tuning.tier.label} " +
-                        "players=${activePlayerCount()} preloadRunning=${preloadRunningCount()} " +
-                        "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount"
-                )
-                loadStartedAtMs = 0L
+            } else if (slot == previewSlotIndex) {
+                _previewFirstFrame.value = true
+                Log.d(TAG, "preview firstFrame key=${slotKeys[slot]} pos=${slotPlayers[slot].currentPosition}")
+                // 屏外预览只预解码首帧：首帧渲染后暂停停在第 0 帧，滑过半页 / 切源时再恢复播放
+                if (slotPauseOnFirstFrame[slot]) {
+                    slotPauseOnFirstFrame[slot] = false
+                    runCatching { slotPlayers[slot].pause() }
+                }
             }
         }
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-            _state.value = PlaybackState.Error(error.message ?: "播放失败")
-            Log.w(TAG, "playerError key=$loadLabel code=${error.errorCodeName}: ${error.message}")
+            if (slot == mainSlotIndex) {
+                _state.value = PlaybackState.Error(error.message ?: "播放失败")
+                Log.w(TAG, "playerError key=$loadLabel code=${error.errorCodeName}: ${error.message}")
+            } else {
+                Log.w(TAG, "preview playerError key=${slotKeys[slot]} code=${error.errorCodeName}: ${error.message}")
+            }
         }
     }
 
+    private val slotListeners: Array<Player.Listener> = Array(SLOT_COUNT) { slot -> SlotListener(slot) }
+
     init {
-        player.addListener(listener)
-        previewPlayer.addListener(previewListener)
+        for (slot in 0 until SLOT_COUNT) slotPlayers[slot].addListener(slotListeners[slot])
         startTicker()
         Log.d(
             TAG,
-            "players active=${activePlayerCount()} main=1 preload=0 limit=${tuning.maxActivePlayers} " +
+            "players active=${activePlayerCount()} mainSlot=0 previewSlots=${tuning.previewSlots} slots=$SLOT_COUNT " +
+                "preload=0 limit=${tuning.maxActivePlayers} " +
                 "tier=${tuning.tier.label} memClass=${tuning.memoryClassMb}MB lowRam=${tuning.lowRamDevice} " +
                 "preloadSlots=${tuning.preloadSlots} coverH=${tuning.coverTargetHeightPx}px " +
                 "freezeDiv=${tuning.freezeFrameDivisor}"
         )
     }
 
-    /** 当前存活的 ExoPlayer 总数（主 1 + 未释放的预载实例）；应始终 ≤ [PlaybackTuning.maxActivePlayers]。 */
+    /** 当前存活的 ExoPlayer 总数（主槽位 1 + 已加载的预览槽位 + 未释放的预载实例）；应始终 ≤ [PlaybackTuning.maxActivePlayers]。 */
     fun activePlayerCount(): Int =
-        1 + (if (previewVideoId != null) 1 else 0) + preloadPlayers.count { it != null }
+        1 + (if (previewVideoId != null) 1 else 0) + (if (reserveVideoId != null) 1 else 0) +
+            preloadPlayers.count { it != null }
 
     /** 当前正在加载 / 缓冲的预载路数（已 stop 的槽位不计）。 */
     fun preloadRunningCount(): Int = preloadKeys.count { it != null }
@@ -282,6 +361,13 @@ class PlayerController(
         currentMainKey = ""
         loadLabel = "local"
         currentVideoUrl = ""
+        currentSpeed = speed
+        val slot = mainSlotIndex
+        slotVideoIds[slot] = null
+        slotKeys[slot] = ""
+        slotUrls[slot] = ""
+        slotStreams[slot] = null
+        slotFirstFrame[slot] = false
         beginLoad(speed)
         player.setMediaItem(mediaItem)
         player.prepare()
@@ -294,6 +380,7 @@ class PlayerController(
      *
      * @param cacheKey 稳定缓存键（bvid_cid_qn）。非空时走共享磁盘缓存：已预加载 / 看过的字节直接命中，
      *   主播放器无需重新走网络缓冲；为空时退回不带缓存的直连。
+     * @param videoId 业务视频 id（写进主槽位元数据，供角色互换 / 界面判断当前主槽位承载的是哪条）
      */
     fun loadStreams(
         streams: PlayStreams,
@@ -301,17 +388,31 @@ class PlayerController(
         startPositionMs: Long = 0L,
         title: String = "",
         author: String = "",
-        cacheKey: String = ""
+        cacheKey: String = "",
+        videoId: String = ""
     ) {
         // 主播放器即将接管该视频：只停掉同一缓存 key 的预载，避免并发读写；
         // 其余预载槽位继续写缓存，不浪费已经拉取的流量（低端机顺手释放已停槽位）
         if (cacheKey.isNotEmpty()) stopPreload(cacheKey)
+        // 预览槽位若正承载同一缓存键（回退路径主层接管同一视频）：先停掉预览槽位，
+        // 避免两路同时解码 / 读同一条缓存；预览画面由主层占位立即兜底
+        if (cacheKey.isNotEmpty() && previewKey == cacheKey) stopPreview()
+        // 保留槽位若正握着同一条（回退路径主层重新加载同一视频）：清掉它，避免两路同解码
+        if (cacheKey.isNotEmpty() && reserveKey == cacheKey) clearSlot(reserveSlotIndex)
+        val slot = mainSlotIndex
+        slotVideoIds[slot] = videoId.takeIf { it.isNotEmpty() }
+        slotStreams[slot] = streams
+        slotKeys[slot] = cacheKey
+        slotUrls[slot] = streams.videoUrl
+        slotFirstFrame[slot] = false
+        slotPauseOnFirstFrame[slot] = false
         currentMainKey = cacheKey
         // 旧页面遗留的挂起请求里可能还包含当前视频：主 Player 已接管，直接从待预载列表剔除，
         // 避免停稳后被空闲门控重新预载一遍正在播放的视频
         pendingPreloads = pendingPreloads.filterNot { it.cacheKey == cacheKey }
         loadLabel = cacheKey.ifEmpty { "no-cache" }
         currentVideoUrl = streams.videoUrl
+        currentSpeed = speed
         beginLoad(speed, startPositionMs)
         val source = if (cacheKey.isNotEmpty()) {
             buildMediaSource(streams, title, author, cacheKey)
@@ -355,7 +456,7 @@ class PlayerController(
 
     /**
      * 刷流拖动 / fling 状态变化（由 FeedScreen 的 scroll 状态驱动）：
-     * - 开始滑动：立刻暂停预载；低端机同时释放预载 Player，使滑动中活跃 ExoPlayer 恒为 1；
+     * - 开始滑动：立刻暂停预载；低端机同时释放预载 Player，使滑动中活跃预载路数为 0；
      * - 停稳：延迟 [PlaybackTuning.preloadIdleDelayMs] 再检查缓冲门控，避开落定动画与首帧渲染。
      */
     fun onFeedScrolling(scrolling: Boolean) {
@@ -391,17 +492,17 @@ class PlayerController(
         }
     }
 
-    /** 取消全部预载（关闭预载 / 非 Wi-Fi / 没有后续条目时调用）：停止并释放全部预载 Player，主 Player 不动。 */
+    /** 取消全部预载（关闭预载 / 非 Wi-Fi / 没有后续条目时调用）：停止并释放全部预载 Player，播放槽位不动。 */
     fun cancelPreload() {
         pendingPreloads = emptyList()
         preloadStartJob?.cancel()
         failedPreloadKeys.clear()
         lastGateLog = ""
-        // 主 Player 切片 / 关闭预载时调用：只停预载路，唯一主 Player 不受影响
+        // 主 Player 切片 / 关闭预载时调用：只停预载路，播放槽位不受影响
         pausePreload(release = true, event = "cancel")
     }
 
-    /** 停止全部预载；release=true 时连预载 Player 实例一起释放（主 Player 始终保留）。 */
+    /** 停止全部预载；release=true 时连预载 Player 实例一起释放（播放槽位始终保留）。 */
     private fun pausePreload(release: Boolean, event: String) {
         var changed = false
         for (i in 0 until MAX_PRELOAD_SLOTS) {
@@ -426,7 +527,7 @@ class PlayerController(
         }
     }
 
-    /** 释放单个预载槽位（只影响预载路，绝不触碰主 Player）。 */
+    /** 释放单个预载槽位（只影响预载路，绝不触碰播放槽位）。 */
     private fun releaseSlot(index: Int, event: String) {
         preloadKeys[index] = null
         val p = preloadPlayers[index] ?: return
@@ -470,8 +571,12 @@ class PlayerController(
     private fun maybeStartPendingPreload() {
         if (feedScrolling) return
         trimPreloadSlots()
-        // 过滤掉主 Player 当前正在播放的 key：预载只服务后面的视频
-        val requests = pendingPreloads.filterNot { it.cacheKey == currentMainKey }
+        // 过滤掉主槽位正在播放 / 预览槽位已承载的 key：预载只服务两者之外的后续视频，
+        // 避免与预览 / 主播放并发读写同一缓存键
+        val previewHeldKey = previewKey
+        val requests = pendingPreloads.filterNot {
+            it.cacheKey == currentMainKey || (previewHeldKey.isNotEmpty() && it.cacheKey == previewHeldKey)
+        }
         if (requests.isEmpty() || tuning.preloadSlots <= 0) {
             if (preloadKeys.any { it != null } || preloadPlayers.any { it != null }) {
                 pausePreload(release = true, event = "idleEmpty")
@@ -482,7 +587,7 @@ class PlayerController(
         val ready = state == Player.STATE_READY || state == Player.STATE_ENDED
         val bufferedAhead = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
         // 缓冲水位 < preloadStopAheadMs：立即停掉正在运行的预载，把带宽全部还给当前视频
-        // 恢复操作：只 stop 预载槽位（release 与否按设备分级），主 Player 不动；水位回升后由本函数自动重启
+        // 恢复操作：只 stop 预载槽位（release 与否按设备分级），播放槽位不动；水位回升后由本函数自动重启
         if (state != Player.STATE_ENDED && bufferedAhead < tuning.preloadStopAheadMs &&
             preloadKeys.any { it != null }
         ) {
@@ -620,6 +725,7 @@ class PlayerController(
         // 直到新视频 onVideoSizeChanged 回调（_loadAspect > 0）才校准，避免整页先塌成 16:9 再跳回
         _loadAspect.value = 0f
         _firstFrameRendered.value = false
+        slotFirstFrame[mainSlotIndex] = false
         player.playbackParameters = PlaybackParameters(speed)
     }
 
@@ -629,6 +735,7 @@ class PlayerController(
      */
     fun invalidateFirstFrame() {
         _firstFrameRendered.value = false
+        slotFirstFrame[mainSlotIndex] = false
         _state.value = PlaybackState.Loading
         loadStartedAtMs = SystemClock.uptimeMillis()
     }
@@ -643,6 +750,7 @@ class PlayerController(
     }
 
     fun setSpeed(speed: Float) {
+        currentSpeed = speed
         player.playbackParameters = PlaybackParameters(speed)
     }
 
@@ -653,8 +761,20 @@ class PlayerController(
     }
 
     /**
-     * 预播一条视频（静音，无媒体会话归属）：同一条已在预览则忽略。
-     * 与主播放器共用 cacheKey / 磁盘缓存，切到该页时主播放器首帧前仍由预览层实时画面顶着。
+     * 切源瞬间暂停当前主播放器：新卡片滑入期间不继续播放旧源声音（旧主槽位随后在角色互换时转为预览槽位）。
+     * @param keepVideoId 若主播放器承载的正是该视频（切到的来源首条恰好就是当前视频）则保持播放状态不动
+     */
+    fun pauseMainForSwitch(keepVideoId: String? = null) {
+        if (keepVideoId != null && slotVideoIds[mainSlotIndex] == keepVideoId) return
+        runCatching {
+            val p = player
+            if (p.playWhenReady || p.isPlaying) p.pause()
+        }
+    }
+
+    /**
+     * 预播一条视频到当前预览槽位（静音，无媒体会话归属）：同一条已在预览则忽略。
+     * 与主播放器共用 cacheKey / 磁盘缓存，切到该页时通过 [promotePreviewToMain] 直接升级为主播放器。
      */
     fun previewStreams(
         videoId: String,
@@ -664,53 +784,242 @@ class PlayerController(
         author: String = "",
         startPositionMs: Long = 0L
     ) {
-        if (previewVideoId == videoId && previewKey == cacheKey && previewPlayer.mediaItemCount > 0) return
-        previewVideoId = videoId
-        previewKey = cacheKey
+        // 与主播放同一缓存键：不重复解码（主槽位已承载该视频），避免两路争缓存与解码器
+        if (cacheKey.isNotEmpty() && cacheKey == currentMainKey) return
+        // 目标视频已由保留槽位（上一张主卡片）承载：不重复加载，翻回 / 切回时直接角色互换
+        if (slotVideoIds[reserveSlotIndex] == videoId &&
+            (cacheKey.isEmpty() || slotKeys[reserveSlotIndex] == cacheKey)
+        ) return
+        val slot = previewSlot
+        val p = slotPlayers[slot]
+        if (slotVideoIds[slot] == videoId && slotKeys[slot] == cacheKey && p.mediaItemCount > 0) return
+        // 预览即将接管这条视频：先停掉同一条的预载，避免预载写入与预览读取并发争用同一缓存键
+        if (cacheKey.isNotEmpty()) stopPreload(cacheKey)
+        slotVideoIds[slot] = videoId
+        slotKeys[slot] = cacheKey
+        slotUrls[slot] = streams.videoUrl
+        slotStreams[slot] = streams
+        slotFirstFrame[slot] = false
+        slotPauseOnFirstFrame[slot] = true
+        slotVideoSizes[slot] = VideoSize.UNKNOWN
         _previewFirstFrame.value = false
-        previewPauseOnFirstFrame = true
         val start = SystemClock.uptimeMillis()
+        slotLoadStartedAt[slot] = start
         runCatching {
-            previewPlayer.stop()
-            previewPlayer.setMediaSource(buildMediaSource(streams, title, author, cacheKey))
-            if (startPositionMs > 0L) previewPlayer.seekTo(startPositionMs)
-            previewPlayer.prepare()
-            previewPlayer.playWhenReady = true
+            p.stop()
+            p.setMediaSource(buildMediaSource(streams, title, author, cacheKey))
+            if (startPositionMs > 0L) p.seekTo(startPositionMs)
+            p.prepare()
+            p.playWhenReady = true
         }.onSuccess {
             Log.d(
                 TAG,
-                "preview LOAD video=$videoId key=$cacheKey costMs=${SystemClock.uptimeMillis() - start} " +
+                "preview LOAD video=$videoId key=$cacheKey startPos=$startPositionMs " +
+                    "costMs=${SystemClock.uptimeMillis() - start} " +
                     "players=${activePlayerCount()} tier=${tuning.tier.label}"
             )
         }.onFailure {
-            previewVideoId = null
-            previewKey = ""
+            slotVideoIds[slot] = null
+            slotKeys[slot] = ""
+            slotUrls[slot] = ""
+            slotStreams[slot] = null
+            slotFirstFrame[slot] = false
+            _previewFirstFrame.value = false
         }
     }
 
-    /** 手指拖过半页（即将进入该页）：预览层从首帧起播，画面先动起来，主播放器随后无缝接管 */
+    /** 手指拖过半页（即将进入该页）：预览层从首帧起播，画面先动起来，随后角色互换无缝接管 */
     fun resumePreview() {
         if (previewVideoId == null) return
-        previewPauseOnFirstFrame = false
+        val slot = previewSlot
+        slotPauseOnFirstFrame[slot] = false
         runCatching {
-            if (!previewPlayer.isPlaying) previewPlayer.play()
+            if (!slotPlayers[slot].isPlaying) slotPlayers[slot].play()
         }
     }
 
-    /** 预览层当前播放进度：主播放器接管同一视频时从这里续上，画面时间连续不跳 */
-    fun previewPositionMs(): Long = runCatching { previewPlayer.currentPosition }.getOrDefault(0L)
+    /** 预览层当前播放进度：主播放器回退接管同一视频时从这里续上，画面时间连续不跳 */
+    fun previewPositionMs(): Long = runCatching { slotPlayers[previewSlot].currentPosition }.getOrDefault(0L)
 
-    /** 停止并清空预览层（列表末尾 / 进入小窗 / 离开刷流） */
-    fun stopPreview() {
-        if (previewVideoId == null && previewPlayer.mediaItemCount == 0) return
-        previewVideoId = null
-        previewKey = ""
-        previewPauseOnFirstFrame = true
+    /**
+     * 角色互换（v0.27.0 核心）：把当前预览槽位（下一张卡片）升级为主播放槽位。
+     *
+     * 同一路 ExoPlayer、同一个已经渲染出首帧的 TextureView 直接成为主画面：
+     * 不 setMediaSource、不 prepare、不 seek、不重建视图、不重绑 Surface，进度 / 音轨无缝连续。
+     * 旧主槽位静音暂停转为「保留槽位」（上一张主卡片，保留已解码画面与进度）；原保留槽位清空转为
+     * 预览槽位待命。目标不存在 / IDLE / 出错时返回 false，由调用方回退到主槽位重新加载。
+     *
+     * @param play true：升级后立即起播；false：保持暂停（回访暂停态卡片）
+     */
+    fun promotePreviewToMain(play: Boolean = true): Boolean {
+        val pvSlot = previewSlotIndex
+        val pv = slotPlayers[pvSlot]
+        val videoId = slotVideoIds[pvSlot] ?: return false
+        if (pv.playbackState == Player.STATE_IDLE || pv.playerError != null) return false
+        val oldSlot = mainSlotIndex
+        val old = slotPlayers[oldSlot]
+        val oldReserve = reserveSlotIndex
+
+        // 先切角色索引：旧主槽位随后的 pause 回调会被 SlotListener 忽略（已不属于主槽位）
+        mainSlotIndex = pvSlot
+        reserveSlotIndex = oldSlot
+        previewSlotIndex = oldReserve
+
+        // 旧主槽位 → 保留槽位：静音暂停、保留媒体源与已渲染画面（翻回 / 切回时直接再互换，进度连续）
+        old.volume = 0f
+        runCatching { old.pause() }
+        // 原保留槽位 → 预览槽位：清空待命，随后由界面登记下一张卡片预播
+        clearSlot(oldReserve)
         _previewFirstFrame.value = false
-        runCatching {
-            previewPlayer.stop()
-            previewPlayer.clearMediaItems()
+
+        applyPromotedMain(pvSlot, videoId, play, fromRole = "preview")
+        return true
+    }
+
+    /**
+     * 角色互换：把保留槽位（上一张主卡片 / 上一次离开的来源卡片）升级为主播放槽位，与主槽位对调，
+     * 预览槽位（下一张卡片）保持不变。用于翻回上一张卡片、切回刚离开的来源：同样零重载、进度连续。
+     */
+    fun promoteReserveToMain(play: Boolean = true): Boolean {
+        val rsSlot = reserveSlotIndex
+        val rs = slotPlayers[rsSlot]
+        val videoId = slotVideoIds[rsSlot] ?: return false
+        if (rs.playbackState == Player.STATE_IDLE || rs.playerError != null) return false
+        val oldSlot = mainSlotIndex
+        val old = slotPlayers[oldSlot]
+
+        mainSlotIndex = rsSlot
+        reserveSlotIndex = oldSlot
+
+        // 旧主槽位 → 保留槽位：静音暂停、保留媒体源与画面；保留槽位 → 主槽位
+        old.volume = 0f
+        runCatching { old.pause() }
+
+        applyPromotedMain(rsSlot, videoId, play, fromRole = "reserve")
+        return true
+    }
+
+    /**
+     * 统一互换入口：按视频 id 在预览槽位 / 保留槽位里找到承载它的那一槽并升级为主播放槽位。
+     * @return 找不到或该槽位不可用（IDLE / 出错）时返回 false，调用方回退主槽位重新加载
+     */
+    fun promoteAnyToMain(videoId: String, play: Boolean = true): Boolean = when (videoId) {
+        slotVideoIds[previewSlotIndex] -> promotePreviewToMain(play)
+        slotVideoIds[reserveSlotIndex] -> promoteReserveToMain(play)
+        else -> false
+    }
+
+    /** 目标视频是否已由预览槽位或保留槽位承载（可直接角色互换，零重载） */
+    fun holdsVideo(videoId: String): Boolean =
+        slotVideoIds[previewSlotIndex] == videoId || slotVideoIds[reserveSlotIndex] == videoId
+
+    /** 互换成功后把新主槽位的音量 / 倍速 / 对外状态一次性同步（首帧 / 尺寸 / 进度 / 缓存键 / 日志） */
+    private fun applyPromotedMain(slot: Int, videoId: String, play: Boolean, fromRole: String) {
+        val p = slotPlayers[slot]
+        p.volume = 1f
+        p.playbackParameters = PlaybackParameters(currentSpeed)
+        slotPauseOnFirstFrame[slot] = false
+        _mainSlot.value = mainSlotIndex
+        _firstFrameRendered.value = slotFirstFrame[slot]
+        _previewFirstFrame.value = false
+        _videoSize.value = slotVideoSizes[slot]
+        _loadAspect.value = aspectOf(slotVideoSizes[slot])
+        currentMainKey = slotKeys[slot]
+        currentVideoUrl = slotUrls[slot]
+        // 互换后该视频成为主播放：停掉同键预载并移出待预载列表（与 loadStreams 保持同一恢复语义）
+        if (currentMainKey.isNotEmpty()) {
+            stopPreload(currentMainKey)
+            pendingPreloads = pendingPreloads.filterNot { it.cacheKey == currentMainKey }
         }
+        loadLabel = slotKeys[slot].ifEmpty { "swap" }
+        loadStartedAtMs = 0L
+        runCatching { if (play) p.play() else p.pause() }
+        syncState()
+        syncProgress()
+        Log.d(
+            TAG,
+            "swap promote video=$videoId key=${slotKeys[slot]} slot=$slot->main from=$fromRole play=$play " +
+                "first=${slotFirstFrame[slot]} pos=${p.currentPosition} players=${activePlayerCount()} " +
+                "tier=${tuning.tier.label}"
+        )
+    }
+
+    /** 清空指定非主槽位（预览 / 保留）：停止、清空媒体并复位元数据 */
+    private fun clearSlot(slot: Int) {
+        val p = slotPlayers[slot]
+        runCatching {
+            p.stop()
+            p.clearMediaItems()
+        }
+        slotVideoIds[slot] = null
+        slotKeys[slot] = ""
+        slotUrls[slot] = ""
+        slotStreams[slot] = null
+        slotFirstFrame[slot] = false
+        slotPauseOnFirstFrame[slot] = true
+        slotVideoSizes[slot] = VideoSize.UNKNOWN
+        slotLoadStartedAt[slot] = 0L
+    }
+
+    /**
+     * 后台预热一条视频的共享磁盘缓存（不建 ExoPlayer、不出声、不占播放槽位）：
+     * 按与主 / 预览播放器完全相同的缓存键映射把开头若干字节写入 SimpleCache，
+     * 切到该来源时预览播放器直接命中缓存起播，首帧不再等待网络。仅 IO 线程执行、失败静默。
+     */
+    fun warmCache(
+        streams: PlayStreams,
+        cacheKey: String,
+        maxBytes: Long = 1_800_000L
+    ) {
+        if (cacheKey.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val cacheFactory = CacheDataSource.Factory()
+                .setCache(mediaCache)
+                .setUpstreamDataSourceFactory(httpFactory())
+                .setCacheKeyFactory { spec: DataSpec -> urlCacheKeys[spec.uri.toString()] ?: spec.uri.toString() }
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            val targets = buildList {
+                add(Triple(streams.videoUrl, "$cacheKey-v", maxBytes))
+                streams.audioUrl?.takeIf { it.isNotEmpty() }?.let { url ->
+                    add(Triple(url, "$cacheKey-a", 200_000L))
+                }
+            }
+            for ((url, key, limit) in targets) {
+                runCatching {
+                    urlCacheKeys[url] = key
+                    val dataSource = cacheFactory.createDataSource()
+                    val spec = DataSpec.Builder()
+                        .setUri(android.net.Uri.parse(url))
+                        .setPosition(0L)
+                        .setLength(limit)
+                        .build()
+                    dataSource.open(spec)
+                    try {
+                        val buf = ByteArray(32 * 1024)
+                        var total = 0L
+                        while (total < limit) {
+                            val read = dataSource.read(buf, 0, buf.size)
+                            if (read == -1) break
+                            total += read
+                        }
+                        Log.d(TAG, "warmCache key=$key bytes=$total")
+                    } finally {
+                        runCatching { dataSource.close() }
+                    }
+                }
+            }
+        }
+    }
+
+    /** 停止并清空当前预览槽位（列表末尾 / 进入小窗 / 离开刷流） */
+    fun stopPreview() {
+        val slot = previewSlot
+        if (slotVideoIds[slot] == null && slotPlayers[slot].mediaItemCount == 0) {
+            _previewFirstFrame.value = false
+            return
+        }
+        clearSlot(slot)
+        _previewFirstFrame.value = false
         Log.d(TAG, "preview STOP players=${activePlayerCount()}")
     }
 
@@ -718,10 +1027,10 @@ class PlayerController(
         tickerJob?.cancel()
         preloadStartJob?.cancel()
         pendingPreloads = emptyList()
-        player.removeListener(listener)
-        player.release()
-        previewPlayer.removeListener(previewListener)
-        runCatching { previewPlayer.release() }
+        for (slot in 0 until SLOT_COUNT) {
+            slotPlayers[slot].removeListener(slotListeners[slot])
+            runCatching { slotPlayers[slot].release() }
+        }
         for (i in 0 until MAX_PRELOAD_SLOTS) {
             runCatching { preloadPlayers[i]?.release() }
             preloadPlayers[i] = null
@@ -759,7 +1068,17 @@ class PlayerController(
         _state.value = next
     }
 
+    private fun aspectOf(videoSize: VideoSize): Float =
+        if (videoSize.width > 0 && videoSize.height > 0) {
+            (videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height).coerceIn(0.3f, 4f)
+        } else {
+            0f
+        }
+
     private companion object {
+        /** 播放器槽位数量：主播放位 + 预览预播位（下一张）+ 保留位（上一张）（角色可互换，实例固定不重建）。 */
+        const val SLOT_COUNT = 3
+
         /** 预载数组的物理上限（高端机 2 路）；实际允许路数由 [PlaybackTuning.preloadSlots] 决定。 */
         const val MAX_PRELOAD_SLOTS = 2
 

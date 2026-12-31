@@ -4,6 +4,8 @@
 
 ## 当前版本
 
+**v0.27.0（M29，源码，未发版）**：播放器升级为**三槽位角色互换**（抖音级切源 / 翻页，突破单 Player 约束）——① `PlayerController` 持有 3 个固定物理 `ExoPlayer` 槽位（主播放 / 预览 = 下一张卡片 / 保留 = 上一张主卡片）+ 每槽位一个常驻 `PlayerView`，`player` / `previewPlayer` 改为按角色索引计算的只读属性；`promotePreviewToMain` / `promoteReserveToMain` / `promoteAnyToMain(videoId)` 做角色互换：待播视频已由预览或保留槽位承载时，同一路 ExoPlayer 连同已渲染首帧的 TextureView 直接成为主画面（不 `setMediaSource` / `prepare` / 重建视图 / 重绑 Surface），旧主槽位静音暂停转为保留槽位、原保留槽位清空转为预览槽位；② `PlaybackService` 监听 `controller.mainSlot`，角色互换后重建 `MediaSession` 改绑新主播放器；③ `FeedScreen` 视频层改为 3 个固定槽位图层（`graphicsLayer` 按角色算位移与透明度），切源 effect 把目标视频立即交给预览槽位、旧页抓帧改为并行异步回填不再阻塞转场，加载 effect 统一「互换优先、不可用才回退主槽位重新加载」；④ 启动预取新增 `warmCache`（按同一 cacheKey 把其它来源首条视频 / 音频开头字节写入共享 `SimpleCache`，不新建播放器），首帧预取 `grabFirstFrame` 改用带 Chrome UA + 超时保护的取帧器（修复裸 `MediaMetadataRetriever` 卡住预取协程导致切源慢数秒的问题）；⑤ 修复预览槽位与预载池并发读写同一缓存键导致预览卡住并报网络错误的问题（`previewStreams` 先停同键预载、预载门控跳过主 / 预览持有键、互换后停同键预载）；⑥ `PlaybackTuning` 新增 `previewSlots`（LOW 0 / MID 2 / HIGH 2），`maxActivePlayers = 1 + previewSlots + preloadSlots`（LOW 2 / MID 4 / HIGH 5）。
+
 **v0.26.0（M28，源码，未发版）**：长按进度条升级为「帧级胶片预览 + 实时拨动」——① 新增 `FrameThumbnailLoader`（`MediaMetadataRetriever` + 标准 Chrome UA / Referer、`setDataSource` 2.6s 超时保护、LruCache、进入页面即预热，实测预热 570ms、单格 50–100ms）；② 新增 `FrameSeekPreview` 浮层：7 格 1 秒间隔胶片缩略图条（中心格优先加载、中央指示线）、`mm:ss.SSS · 帧 N · 精准调节进度中` 提示，悬于进度条上方不遮挡按钮；③ `VideoProgressBar` 新增 `videoUrl / onFinePreviewChange / onFinePreviewPosition`：长按约 400ms 进入精细模式即暂停并跳到按下位置，左右拨动以整轨 8%（约 1 帧/像素）灵敏度移动、节流 90ms 让主播放器 seek 到预览帧（主画面实时跟手变化，画面即大预览），松手统一 seek 并恢复播放，精细模式隐藏原时间气泡避重复；④ 切源体验治理：启动预取改为每个来源独立协程并行 + 失败重试（修复热门源长期未被预取、切源仍需 0.5s 网络解析的问题），`prefetchCache` 窗口 8 → 16；切源首次进入时由第二路预览播放器即时接管（缓存命中 40ms 级加载，未命中先异步解析再交由预览层），主播放器等预览出首帧后再接管（最多 1.2s，避免两路争解码拖慢首帧）；转场改为「旧画面留在原位垫底、新页整页滑入覆盖」，共享层在新页无画面时透明（`layerHasFrame`）、主 TextureView 首帧前 alpha 归 0，旧页底图等新页真正有画面（主层首帧或预览层接管）后再撤下（3s 兜底），切源全程不再出现整屏黑。
 
 **v0.25.0（M27，源码，未发版）**：突破单 Player——新增第二路静音「预览播放器」常驻预解码下一张卡片：上下滑时下一页是真实视频画面（停在首帧，拖过半页后起播），落定后主播放器从预览进度接管（`previewStreams / resumePreview / previewPositionMs`，与主播放器共用磁盘缓存与 cacheKey；MID/HIGH 启用，LOW 自动关闭；预载池在启用预览时只预载后第 2 条避免重复解码）；推荐 / 关注 / 热门做成可横向 1:1 跟手拖动的三张卡片（横滑超过 22% 屏宽或快速 fling 切换，松手由 `feedEnter` 从当前拖动进度接续，顶栏固定、内容区整体平移，边界与未登录的关注源不可拖入）；切源与横拖卡片占位升级为「首帧级」——后台 `MediaMetadataRetriever` 预取各源首条真实首帧（360 宽小图，缓存于 `firstFrames`，播放首帧就绪时也会补抓），切源 / 相邻页 / 卡片预览优先用它（构图与视频一致，不再用 16:9 封面裁切）；底部进度条支持长按（约 400ms）进入帧级精细调节：灵敏度降为整轨对应总时长 8%（约 1 帧/像素），气泡显示 `mm:ss.SSS · 帧 N`，松手 seek。
@@ -74,6 +76,8 @@
 | `0.20.0` | M21 | 低端机播放降载：设备分级预载上限、滑动暂停预载、后台线程下采样抓帧、封面占位按显示尺寸请求、播放观测日志 |
 | `0.20.1` | M21.1 | 低端跳过抓帧改用降采样封面、预载跳过主 Player 当前播放 key（真机复测修正） |
 | `0.25.0` | M27 | 突破单 Player：第二路静音预览播放器预解码下一张卡片 + 落定接管；推荐/关注/热门三卡片横向跟手拖动；首帧级占位（MediaMetadataRetriever 预取首帧）；进度条长按帧级精细调节（未发版） |
+| `0.26.0` | M28 | 长按进度条帧级胶片预览（缩略图条 + 实时 seek 预览 + 帧号/毫秒）+ 切源并行预取 / 预览层优先接管 / 旧画面垫底不黑屏（未发版） |
+| `0.27.0` | M29 | 三槽位角色互换（主/预览/保留）+ 会话改绑：切源、翻页、翻回直接互换升级零重载；启动缓存预热、抓帧异步化、首帧预取超时保护（未发版） |
 | `0.26.0` | M28 | 长按进度条帧级胶片预览（缩略图条 + 实时 seek 预览 + 帧号/毫秒）+ 切源并行预取 / 预览层优先接管 / 旧画面垫底不黑屏（未发版） |
 | `0.25.0` | M27 | 突破单 Player：第二路静音预览播放器预解码下一张卡片 + 落定接管；推荐/关注/热门三卡片横向跟手拖动；首帧级占位（MediaMetadataRetriever 预取首帧）；进度条长按帧级精细调节（未发版） |
 | `0.24.0` | M26 | 上下滑 / 切页动画对齐抖音：布局比例不塌陷（layoutAspect + playUrl 宽高）、共享视频层 1:1 跟手不淡出、占位同构图、切源整页轨道位移与首条 playUrl 预解析（未发版） |
