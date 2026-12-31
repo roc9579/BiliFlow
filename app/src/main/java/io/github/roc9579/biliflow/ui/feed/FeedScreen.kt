@@ -114,6 +114,7 @@ import io.github.roc9579.biliflow.data.model.InteractionState
 import io.github.roc9579.biliflow.data.model.PagePart
 import io.github.roc9579.biliflow.data.model.PlayStreams
 import io.github.roc9579.biliflow.data.model.QualityOption
+import io.github.roc9579.biliflow.data.model.SeasonEpisode
 import io.github.roc9579.biliflow.data.model.VideoItem
 import io.github.roc9579.biliflow.player.PlaybackProgress
 import io.github.roc9579.biliflow.player.PlaybackState
@@ -228,6 +229,8 @@ fun FeedScreen(
     val onlineCounts = remember { mutableStateMapOf<String, String>() }
     /** 展开简介下方按需加载的官方相关推荐 */
     val relatedCache = remember { mutableStateMapOf<String, List<VideoItem>>() }
+    /** 每个视频的话题标签（官方 tag 接口，简介页签打开时按需加载） */
+    val videoTags = remember { mutableStateMapOf<String, List<String>>() }
     /** 长按点赞一键三连的蓄力进度（0..1） */
     var tripleCharge by remember { mutableFloatStateOf(0f) }
     var tripleCharging by remember { mutableStateOf(false) }
@@ -737,6 +740,8 @@ fun FeedScreen(
     // 本次会话内手动点过赞 / 取消赞的视频：避免稍后返回的 view 统计覆盖本地乐观计数
     var locallyToggledLikes by remember { mutableStateOf(emptySet<String>()) }
     var showComments by remember { mutableStateOf(false) }
+    /** 合并面板当前页签：双击 / 评论按钮打开评论页签，点标题 / 简介 / 展开 / 选集打开简介页签 */
+    var sheetTab by remember { mutableStateOf(VideoSheetTab.Intro) }
     // 长按下滑锁定的实时进度 0..1，驱动右下角速度按钮的圆环动画
     var lockProgress by remember { mutableFloatStateOf(0f) }
     var glassRects by remember { mutableStateOf(List(6) { Rect.Zero }) }
@@ -745,14 +750,16 @@ fun FeedScreen(
     var currentQn by remember { mutableStateOf(0) }
     var qualityOptions by remember { mutableStateOf(emptyList<QualityOption>()) }
     var showQualityPicker by remember { mutableStateOf(false) }
-    /** 唤出底部视频详情面板：与评论区互斥，并收起画质档位弹层 */
+    /** 唤出合并面板的简介页签：与评论区互斥，并收起画质档位弹层（原视频详情面板入口） */
     fun openDetailSheet() {
+        sheetTab = VideoSheetTab.Intro
         showComments = false
         showQualityPicker = false
         captionExpanded = true
     }
-    /** 双击画面中央 / 评论按钮唤出评论区：与详情面板、画质档位互斥，不暂停视频 */
+    /** 双击画面中央 / 评论按钮唤出合并面板的评论页签：与简介页签、画质档位互斥，不暂停视频 */
     fun openComments() {
+        sheetTab = VideoSheetTab.Comments
         captionExpanded = false
         showQualityPicker = false
         showComments = true
@@ -914,7 +921,15 @@ fun FeedScreen(
         captionMeta[video.id] = VideoCaptionMeta(
             desc = detail.desc,
             pubdate = detail.pubdate,
-            viewCount = detail.stat.view
+            viewCount = detail.stat.view,
+            danmakuCount = detail.stat.danmaku,
+            coinCount = detail.stat.coin,
+            favoriteCount = detail.stat.favorite,
+            shareCount = detail.stat.share,
+            copyright = detail.copyright,
+            seasonId = detail.seasonId,
+            seasonTitle = detail.seasonTitle,
+            seasonEpisodes = detail.seasonEpisodes
         )
         if (detail.pages.isNotEmpty()) pageParts = detail.pages
         updateVideoCounts(
@@ -936,12 +951,18 @@ fun FeedScreen(
         }
     }
 
-    // 展开详细简介后才按需加载官方相关推荐，整合在简介下方
+    // 简介页签（captionExpanded）打开后才按需加载话题标签与官方相关推荐，整合在简介下方
     LaunchedEffect(captionExpanded, currentVideo?.id, activeRepository) {
         val video = currentVideo ?: return@LaunchedEffect
-        if (!captionExpanded || video.bvid.isEmpty() || relatedCache.containsKey(video.id)) return@LaunchedEffect
-        val list = try { activeRepository.related(video) } catch (e: Exception) { emptyList() }
-        if (list.isNotEmpty()) relatedCache[video.id] = list
+        if (!captionExpanded || video.bvid.isEmpty()) return@LaunchedEffect
+        if (!videoTags.containsKey(video.id)) {
+            val tags = try { activeRepository.videoTags(video) } catch (e: Exception) { emptyList() }
+            videoTags[video.id] = tags
+        }
+        if (!relatedCache.containsKey(video.id)) {
+            val list = try { activeRepository.related(video) } catch (e: Exception) { emptyList() }
+            if (list.isNotEmpty()) relatedCache[video.id] = list
+        }
     }
 
     // 切换视频时恢复原始画面缩放、清除手势提示、折叠简介并回到自动清晰度
@@ -953,6 +974,7 @@ fun FeedScreen(
         qualityOptions = emptyList()
         showQualityPicker = false
         captionExpanded = false
+        sheetTab = VideoSheetTab.Intro
         tripleCharging = false
         tripleCharge = 0f
         danmakuItems = emptyList()
@@ -1141,6 +1163,47 @@ fun FeedScreen(
                 notice = e.message ?: "点赞失败"
             }
         }
+    }
+
+    /** 不喜欢：本地过滤掉当前视频并提示（「更多」面板与简介页签共用）。 */
+    fun markNotInterested() {
+        val video = currentVideo ?: return
+        dislikedIds = dislikedIds + video.id
+        feedItems = feedItems.filter { it.id != video.id }
+        notice = "已标记为不喜欢"
+    }
+
+    /** 投币 1 枚（「更多」面板与简介页签共用，登录 / 错误提示统一走 performInteraction）。 */
+    fun coinCurrent() {
+        val video = currentVideo ?: return
+        performInteraction("已投币 1 枚") {
+            activeRepository.coin(video, 1).also {
+                coinedIds = coinedIds + video.id
+                interaction = interaction.copy(coined = true)
+            }
+        }
+    }
+
+    /** 收藏 / 取消收藏到默认收藏夹（「更多」面板与简介页签共用）。 */
+    fun toggleFavoriteCurrent() {
+        val video = currentVideo ?: return
+        val next = !favedIds.contains(video.id)
+        performInteraction(if (next) "已收藏到默认收藏夹" else "已取消收藏") {
+            activeRepository.favorite(video, next).also {
+                favedIds = if (next) favedIds + video.id else favedIds - video.id
+                interaction = interaction.copy(faved = next)
+            }
+        }
+    }
+
+    /** 分享：复制官方视频链接到剪贴板并上报分享计数（「更多」面板与简介页签共用）。 */
+    fun shareCurrent() {
+        val video = currentVideo ?: return
+        val link = "https://www.bilibili.com/video/${video.bvid}"
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("视频链接", link))
+        scope.launch { activeRepository.share(video) }
+        notice = "已复制视频链接"
     }
 
     // ViewModel 事件副作用：双击中央打开评论区，不暂停、不误触单击；与详情面板互斥
@@ -2483,48 +2546,116 @@ fun FeedScreen(
             }
         }
 
-        // 评论区：面板顶边贴合视频底边（高视频覆盖画面下方一部分），列表滑到顶可继续下拉关闭
+        // 合并面板：简介页签（原视频详情）+ 评论页签（原评论区），弹出入口各自打开对应页签，
+        // 仍与画质面板互斥、共用同一套视频上挤弹簧、下拉关闭物理与暖粉近黑配色
         if (currentVideo != null) {
-            CommentSheet(
-                video = currentVideo,
+            val sheetVideo = currentVideo
+            val meta = captionMeta[sheetVideo.id]
+            val seasonId = meta?.seasonId ?: 0L
+            val seasonTitle = meta?.seasonTitle.orEmpty()
+            VideoSheet(
+                video = sheetVideo,
                 repository = activeRepository,
                 ownMid = credentials.mid(),
-                visible = showComments,
+                visible = showComments || captionExpanded,
+                tab = sheetTab,
+                onTabChange = { next ->
+                    sheetTab = next
+                    if (next == VideoSheetTab.Comments) {
+                        captionExpanded = false
+                        showComments = true
+                    } else {
+                        showComments = false
+                        captionExpanded = true
+                    }
+                },
                 heightFraction = commentLayout.sheetHeightFraction,
-                onDismiss = { showComments = false },
+                intro = VideoIntroData(
+                    desc = meta?.desc.orEmpty().trim()
+                        .takeIf { raw -> raw.any { ch -> ch.isLetterOrDigit() } }.orEmpty(),
+                    pubdate = meta?.pubdate ?: 0L,
+                    viewCount = meta?.viewCount ?: 0,
+                    danmakuCount = meta?.danmakuCount ?: 0,
+                    onlineText = onlineCounts[sheetVideo.id],
+                    copyright = meta?.copyright ?: 0,
+                    tags = videoTags[sheetVideo.id].orEmpty(),
+                    likeCount = sheetVideo.likeCount,
+                    coinCount = meta?.coinCount ?: 0,
+                    favoriteCount = meta?.favoriteCount ?: 0,
+                    shareCount = meta?.shareCount ?: 0,
+                    liked = likedIds.contains(sheetVideo.id),
+                    coined = coinedIds.contains(sheetVideo.id),
+                    faved = favedIds.contains(sheetVideo.id),
+                    disliked = dislikedIds.contains(sheetVideo.id),
+                    parts = pageParts,
+                    activeCid = partCid,
+                    seasonId = seasonId,
+                    seasonTitle = seasonTitle,
+                    seasonEpisodes = meta?.seasonEpisodes.orEmpty(),
+                    related = relatedCache[sheetVideo.id].orEmpty()
+                ),
+                onDismiss = {
+                    showComments = false
+                    captionExpanded = false
+                },
                 onNotice = { notice = it },
-                onCountLoaded = { updateVideoCounts(currentVideo.id, commentCount = it) },
-                onOpenLogin = { showAccountSheet = true }
-            )
-        }
-
-        // 视频详情底部面板：与评论区同款上挤 / 下拉关闭，显示完整简介、发布时间、
-        // 实时在看人数、分 P 选集与官方相关推荐
-        if (currentVideo != null) {
-            val detailVideo = currentVideo
-            VideoDetailSheet(
-                video = detailVideo,
-                visible = captionExpanded,
-                desc = captionMeta[detailVideo.id]?.desc.orEmpty().trim()
-                    .takeIf { raw -> raw.any { ch -> ch.isLetterOrDigit() } }.orEmpty(),
-                pubdate = captionMeta[detailVideo.id]?.pubdate ?: 0L,
-                viewCount = captionMeta[detailVideo.id]?.viewCount ?: 0,
-                onlineText = onlineCounts[detailVideo.id],
-                parts = pageParts,
-                activeCid = partCid,
-                related = relatedCache[detailVideo.id].orEmpty(),
-                heightFraction = commentLayout.sheetHeightFraction,
-                onDismiss = { captionExpanded = false },
+                onCountLoaded = { updateVideoCounts(sheetVideo.id, commentCount = it) },
+                onOpenLogin = { showAccountSheet = true },
+                onLike = { toggleLike() },
+                onDislike = {
+                    markNotInterested()
+                    showComments = false
+                    captionExpanded = false
+                },
+                onCoin = { coinCurrent() },
+                onFavorite = { toggleFavoriteCurrent() },
+                onShare = { shareCurrent() },
+                onOpenAuthor = {
+                    showAuthorSheet = AuthorTarget(
+                        mid = sheetVideo.authorMid,
+                        name = sheetVideo.author,
+                        avatar = sheetVideo.authorAvatar
+                    )
+                },
                 onSelectPart = { part ->
                     partCid = part.cid
+                    showComments = false
                     captionExpanded = false
                     notice = "已切换到 P${part.page} · ${part.part}"
                 },
+                onOpenSeasonEpisode = { episode ->
+                    if (episode.bvid == sheetVideo.bvid) {
+                        val part = pageParts.firstOrNull { episode.cid > 0L && it.cid == episode.cid }
+                        if (part != null) {
+                            partCid = part.cid
+                            notice = "已切换到 P${part.page} · ${part.part}"
+                        } else {
+                            notice = "已在当前视频"
+                        }
+                    } else if (seasonId > 0L) {
+                        // 合集单集属于同 UP 主的其他视频：按官方合集顺序进入临时刷流并定位到该集
+                        openCustomFeed(
+                            CustomFeedSpec.Season(
+                                seasonId = seasonId,
+                                mid = sheetVideo.authorMid,
+                                title = seasonTitle,
+                                authorName = sheetVideo.author,
+                                authorAvatar = sheetVideo.authorAvatar
+                            ),
+                            episode.bvid
+                        )
+                    } else {
+                        notice = "无法打开合集单集"
+                    }
+                    showComments = false
+                    captionExpanded = false
+                },
                 onOpenRelated = { item ->
                     openCustomFeed(
-                        CustomFeedSpec.Related(detailVideo.bvid, detailVideo.title.take(12)),
+                        CustomFeedSpec.Related(sheetVideo.bvid, sheetVideo.title.take(12)),
                         item.id
                     )
+                    showComments = false
                     captionExpanded = false
                 }
             )
@@ -2552,38 +2683,14 @@ fun FeedScreen(
                 interaction = interaction,
                 onDismiss = { showQuickActions = false },
                 onNotice = { notice = it },
-                onCoin = {
-                    val video = currentVideo
-                    performInteraction("已投币 1 枚") {
-                        activeRepository.coin(video, 1).also {
-                            coinedIds = coinedIds + video.id
-                            interaction = interaction.copy(coined = true)
-                        }
-                    }
-                },
-                onFavorite = {
-                    val video = currentVideo
-                    val next = !favedIds.contains(video.id)
-                    performInteraction(if (next) "已收藏到默认收藏夹" else "已取消收藏") {
-                        activeRepository.favorite(video, next).also {
-                            favedIds = if (next) favedIds + video.id else favedIds - video.id
-                            interaction = interaction.copy(faved = next)
-                        }
-                    }
-                },
+                onCoin = { coinCurrent() },
+                onFavorite = { toggleFavoriteCurrent() },
                 onWatchLater = {
                     performInteraction("已加入稍后再看") { activeRepository.addWatchLater(currentVideo) }
                 },
-                onShare = {
-                    scope.launch { activeRepository.share(currentVideo) }
-                },
+                onShare = { shareCurrent() },
                 onSendDanmaku = { showDanmakuInput = true },
-                onNotInterested = {
-                    val video = currentVideo
-                    dislikedIds = dislikedIds + video.id
-                    feedItems = feedItems.filter { it.id != video.id }
-                    notice = "已标记为不喜欢"
-                },
+                onNotInterested = { markNotInterested() },
                 onRefreshFeed = {
                     scope.launch {
                         activeRepository.refreshFeed()
@@ -2768,11 +2875,19 @@ internal fun formatCount(count: Int): String = when {
     else -> count.toString()
 }
 
-/** 当前视频的官方文案元信息（简介 / 发布时间 / 播放量）。 */
+/** 当前视频的官方文案元信息（简介 / 发布时间 / 统计 / 版权 / 合集）。 */
 private data class VideoCaptionMeta(
     val desc: String = "",
     val pubdate: Long = 0L,
-    val viewCount: Int = 0
+    val viewCount: Int = 0,
+    val danmakuCount: Int = 0,
+    val coinCount: Int = 0,
+    val favoriteCount: Int = 0,
+    val shareCount: Int = 0,
+    val copyright: Int = 0,
+    val seasonId: Long = 0L,
+    val seasonTitle: String = "",
+    val seasonEpisodes: List<SeasonEpisode> = emptyList()
 )
 
 /** 官方风格发布时间：同年显示 MM-dd，跨年显示 yyyy-MM-dd。 */

@@ -8,6 +8,7 @@ import io.github.roc9579.biliflow.data.model.DanmakuItem
 import io.github.roc9579.biliflow.data.model.HotSearchItem
 import io.github.roc9579.biliflow.data.model.InteractionState
 import io.github.roc9579.biliflow.data.model.PagePart
+import io.github.roc9579.biliflow.data.model.SeasonEpisode
 import io.github.roc9579.biliflow.data.model.PlayStreams
 import io.github.roc9579.biliflow.data.model.VideoDetail
 import io.github.roc9579.biliflow.data.model.VideoStat
@@ -612,6 +613,27 @@ class BiliFeedRepository(
                 )
             }
         }.orEmpty()
+        // 合集（ugc_season）：可能包含多个分区，按官方顺序拍平全部单集；字段缺失时安全跳过
+        val season = data.optJSONObject("ugc_season")
+        val seasonEpisodes = mutableListOf<SeasonEpisode>()
+        season?.optJSONArray("sections")?.let { sections ->
+            for (i in 0 until sections.length()) {
+                val episodes = sections.optJSONObject(i)?.optJSONArray("episodes") ?: continue
+                for (j in 0 until episodes.length()) {
+                    val ep = episodes.optJSONObject(j) ?: continue
+                    val arc = ep.optJSONObject("arc")
+                    val epBvid = arc?.optString("bvid").orEmpty().ifEmpty { ep.optString("bvid") }
+                    if (epBvid.isEmpty()) continue
+                    seasonEpisodes += SeasonEpisode(
+                        bvid = epBvid,
+                        cid = ep.optLong("cid").takeIf { it > 0L } ?: arc?.optLong("cid") ?: 0L,
+                        title = arc?.optString("title").orEmpty().ifEmpty { ep.optString("title") },
+                        coverUrl = arc?.optString("pic").orEmpty().https(),
+                        durationSec = arc?.optInt("duration") ?: ep.optInt("duration")
+                    )
+                }
+            }
+        }
         return VideoDetail(
             bvid = data.optString("bvid").ifEmpty { video.bvid },
             aid = data.optLong("aid", video.aid),
@@ -634,7 +656,11 @@ class BiliFeedRepository(
             pages = pages,
             ownerMid = owner?.optLong("mid") ?: 0L,
             ownerName = owner?.optString("name").orEmpty(),
-            ownerFace = owner?.optString("face").orEmpty().https()
+            ownerFace = owner?.optString("face").orEmpty().https(),
+            copyright = data.optInt("copyright"),
+            seasonId = season?.optLong("id") ?: 0L,
+            seasonTitle = season?.optString("title").orEmpty(),
+            seasonEpisodes = seasonEpisodes
         )
     }
 
@@ -686,6 +712,22 @@ class BiliFeedRepository(
             }
         }
         return null
+    }
+
+    override suspend fun videoTags(video: VideoItem): List<String> {
+        if (video.bvid.isEmpty()) return emptyList()
+        val cid = if (video.cid > 0L) video.cid else view(video.bvid)?.optLong("cid") ?: 0L
+        val params = buildMap {
+            put("bvid", video.bvid)
+            if (cid > 0L) put("cid", cid.toString())
+        }
+        val data = api.get(BiliEndpoints.ARCHIVE_TAGS, params).optJSONArray("data") ?: return emptyList()
+        return (0 until data.length()).mapNotNull { i ->
+            val tag = data.optJSONObject(i) ?: return@mapNotNull null
+            // bgm 标签已经在左下角 BGM 行展示，这里只保留话题 / 分区类标签
+            if (tag.optString("tag_type") == "bgm") return@mapNotNull null
+            tag.optString("tag_name").takeIf { it.isNotBlank() }
+        }.distinct()
     }
 
     override suspend fun interactionState(video: VideoItem): InteractionState {
@@ -864,6 +906,47 @@ class BiliFeedRepository(
             CustomFeedSpec.WatchLater -> watchLater(page, pageSize)
             CustomFeedSpec.Favorites -> favorites(page, pageSize)
             is CustomFeedSpec.Related -> related(VideoItem(id = spec.bvid, bvid = spec.bvid))
+            is CustomFeedSpec.Season -> seasonVideos(
+                spec.seasonId, spec.mid, spec.authorName, spec.authorAvatar, page, pageSize
+            )
+        }
+    }
+
+    /**
+     * 合集全部单集（公开空间接口）：与官方 Web 合集页一致的顺序，供简介页合集区域点进后连续刷合集。
+     * 合集接口条目不含 owner 字段，用进入合集时当前视频的作者信息补齐，避免左下角显示成「@UP 主」。
+     * 恢复操作：接口失败直接返回空列表，不影响当前视频播放；下次重新进入合集会重新请求。
+     */
+    private suspend fun seasonVideos(
+        seasonId: Long,
+        mid: Long,
+        fallbackAuthor: String,
+        fallbackAvatar: String,
+        page: Int,
+        pageSize: Int
+    ): List<VideoItem> {
+        if (seasonId <= 0L) return emptyList()
+        val json = api.get(
+            BiliEndpoints.SEASON_ARCHIVES,
+            mapOf(
+                "mid" to mid.toString(),
+                "season_id" to seasonId.toString(),
+                "sort_reverse" to "false",
+                "page_num" to page.toString(),
+                "page_size" to pageSize.toString()
+            )
+        )
+        val data = json.optJSONObject("data") ?: return emptyList()
+        return parseList(data.optJSONArray("archives")).map { item ->
+            if (item.authorMid == 0L) {
+                item.copy(
+                    author = fallbackAuthor.ifBlank { item.author },
+                    authorMid = mid,
+                    authorAvatar = fallbackAvatar.ifBlank { item.authorAvatar }
+                )
+            } else {
+                item
+            }
         }
     }
 

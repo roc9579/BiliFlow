@@ -12,14 +12,14 @@ Android 第三方哔哩哔哩客户端，像刷抖音一样刷 B 站。
 
 - **整页沉浸滑动**：沿用官方推荐 / 关注 / 热门顺序，上下滑整页切换、左右整页切来源，视频与每页 UI 一起滑走，顶栏与系统级覆盖层留在屏幕层；返回层级遵循「从哪里来就回哪里去」。
 - **单例 Player + 缓存预载**：全屏唯一 `ExoPlayer` 与常驻 `PlayerView` 由 Activity 作用域 `FeedViewModel` 统一驱动，`playUrl` 按 `bvid_cid_qn` 缓存并跨半页提前起播；后续视频开头写入共享磁盘缓存，并按设备内存分级限制预载路数（低端最多 1 路、滑动中释放），首帧占位始终以 `onRenderedFirstFrame` 撤场。
-- **纯 Kotlin 手势状态机**：单击 / 双击 / 拖动 / 长按的消歧与状态迁移全部在 `GestureStateMachine` 中完成并带单元测试；双击中央 2/4 打开评论区且绝不触发单击暂停，250ms 双击窗口，左 / 右 1/4 快退快进，长按两侧倍速、中间呼出功能面板。
+- **纯 Kotlin 手势状态机**：单击 / 双击 / 拖动 / 长按的消歧与状态迁移全部在 `GestureStateMachine` 中完成并带单元测试；双击中央 2/4 打开底部面板的评论页签且绝不触发单击暂停，250ms 双击窗口，左 / 右 1/4 快退快进，长按两侧倍速、中间呼出功能面板。
 - **公开接口 + 离线兜底**：只调用 B 站 Web 端公开接口（WBI 签名、buvid 指纹、Cookie 加密存储），不破解会员清晰度；接口不可用或风控拦截时自动降级到内置 MDN CC0 示例视频，交互链路始终可用。
 
 ## 安装
 
 ### 下载在线构建产物（推荐）
 
-从 [GitHub Releases](https://github.com/roc9579/BiliFlow/releases) 下载最新 `BiliFlow-v0.20.1.apk` 安装到 Android 8.0+ 设备即可（CI 使用仓库 Secrets 正式密钥签名，可覆盖安装后续版本）。
+从 [GitHub Releases](https://github.com/roc9579/BiliFlow/releases) 下载最新 `BiliFlow-v0.21.0.apk` 安装到 Android 8.0+ 设备即可（CI 使用仓库 Secrets 正式密钥签名，可覆盖安装后续版本）。
 
 ### 本地构建
 
@@ -55,7 +55,7 @@ Windows 下使用 `.\gradlew.bat assembleDebug testDebugUnitTest --offline`；�
 
 ## 版本
 
-最新版本 **v0.20.1**：低端机播放流畅度降载（设备分级预载上限、滑动暂停并释放预载 Player、低端跳过抓帧改用降采样封面占位、封面占位按显示尺寸请求、`BiliFlowPlayback` 观测日志），并修正预载门控重复预载当前播放视频的问题；交互 / 手势 / 评论区 / 抽屉 / letterbox 保持不变。完整版本线见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+最新版本 **v0.21.0**：把视频详情面板与评论面板合并为同一底部面板（`VideoSheet`，顶部居中「简介 | 评论」双页签，选中白色加粗 + 粉色下划线）；简介页签按 B 站视频详情编排——作者头像 / 昵称 / 粉丝与视频数 / 关注胶囊、标题与收起箭头、播放量 · 弹幕数 · 发布日期 · 正在看人数、BV 号与转载声明、简介正文、话题标签 chip、点赞 / 不喜欢 / 投币 / 收藏 / 分享功能行、合集与选集、相关推荐；弹出逻辑（双击中央开评论、点标题 / 简介 / 选集开简介、与画质面板互斥、上挤视频、下拉关闭）与暖粉近黑配色保持不变。完整版本线见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
 ## 文档
 
@@ -63,7 +63,7 @@ Windows 下使用 `.\gradlew.bat assembleDebug testDebugUnitTest --offline`；�
 - [docs/需求方案.md](docs/需求方案.md)：需求复述、实现与验证记录
 - [docs/FEATURES.md](docs/FEATURES.md)：详细功能 / 手势 / 画质 / 弹幕 / 返回层级
 - [docs/RELEASE.md](docs/RELEASE.md)：GitHub Actions、签名 Secrets 与发版流程
-- [docs/CHANGELOG.md](docs/CHANGELOG.md)：M4–M21 全量版本线
+- [docs/CHANGELOG.md](docs/CHANGELOG.md)：M4–M22 全量版本线
 - [docs/CODE_STRUCTURE.md](docs/CODE_STRUCTURE.md)：代码结构、分层约定与开发流程
 
 ## 致谢与许可

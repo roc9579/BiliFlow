@@ -25,8 +25,8 @@ app/src/main/java/io/github/roc9579/biliflow/
 │   ├── VideoPlayer.kt           # 常驻 PlayerView / TextureView
 │   └── VideoCoverLoader.kt      # 内置示例资源封面兜底
 └── ui/
-    ├── feed/                    # FeedScreen / FeedViewModel / GestureStateMachine / CommentSheet /
-    │                            # PlayerGestures / QuickActionPanel / SendDanmakuSheet / VideoDetailSheet
+    ├── feed/                    # FeedScreen / FeedViewModel / GestureStateMachine / VideoSheet（简介 + 评论双页签）/
+    │                            # PlayerGestures / QuickActionPanel / SendDanmakuSheet
     ├── drawer/                  # DrawerSheet（菜单 / 设置 / 关于）
     ├── search/                  # SearchScreen（热搜 / 联想 / 分类结果）
     ├── library/                 # LibraryScreen（历史 / 稍后再看 / 收藏夹有序卡片页）

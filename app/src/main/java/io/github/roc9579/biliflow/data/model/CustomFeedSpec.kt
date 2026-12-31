@@ -19,6 +19,15 @@ sealed class CustomFeedSpec(open val label: String) {
     /** 某条视频的官方相关推荐，按返回顺序直接进刷流。 */
     data class Related(val bvid: String, val title: String = "相关推荐") : CustomFeedSpec("相关推荐：$title")
 
+    /** 某条视频所属合集（ugc_season）的全部单集，按官方顺序直接进刷流；作者信息用于补齐合集接口缺失的 owner 字段。 */
+    data class Season(
+        val seasonId: Long,
+        val mid: Long,
+        val title: String = "合集",
+        val authorName: String = "",
+        val authorAvatar: String = ""
+    ) : CustomFeedSpec("合集：$title")
+
     data object History : CustomFeedSpec("历史记录")
     data object WatchLater : CustomFeedSpec("稍后再看")
     data object Favorites : CustomFeedSpec("收藏夹")

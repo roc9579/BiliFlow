@@ -22,6 +22,15 @@ data class PagePart(
     val durationSec: Int = 0
 )
 
+/** 合集（ugc_season）里的单集；bvid / cid 可直接用于播放或定位分 P。 */
+data class SeasonEpisode(
+    val bvid: String,
+    val cid: Long = 0L,
+    val title: String = "",
+    val coverUrl: String = "",
+    val durationSec: Int = 0
+)
+
 data class VideoDetail(
     val bvid: String,
     val aid: Long = 0L,
@@ -36,7 +45,13 @@ data class VideoDetail(
     val pages: List<PagePart> = emptyList(),
     val ownerMid: Long = 0L,
     val ownerName: String = "",
-    val ownerFace: String = ""
+    val ownerFace: String = "",
+    /** 版权标记（官方 view 接口 copyright）：1 自制（未经作者授权禁止转载），2 转载。 */
+    val copyright: Int = 0,
+    /** 合集 id / 标题 / 全部单集（来自 view 接口 ugc_season，非合集视频为空）。 */
+    val seasonId: Long = 0L,
+    val seasonTitle: String = "",
+    val seasonEpisodes: List<SeasonEpisode> = emptyList()
 )
 
 /** 当前账号对该视频的互动状态；未登录时全部为 false，UI 只在登录态下读取。 */

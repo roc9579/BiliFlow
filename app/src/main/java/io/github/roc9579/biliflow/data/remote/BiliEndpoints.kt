@@ -56,6 +56,8 @@ object BiliEndpoints {
     const val TOVIEW_ADD = "/x/v2/history/toview/add"
     const val DM_POST = "/x/v2/dm/post"
     const val ARCHIVE_RELATED = "/x/web-interface/archive/related"
+    /** UP 主合集（ugc_season）单集列表：公开空间接口，免登录只读。 */
+    const val SEASON_ARCHIVES = "/x/polymer/web-space/seasons_archives_list"
     const val PAGELIST = "/x/player/pagelist"
     const val HISTORY_REPORT = "/x/v2/history/report"
 

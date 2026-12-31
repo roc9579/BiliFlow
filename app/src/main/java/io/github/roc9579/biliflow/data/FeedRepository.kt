@@ -82,6 +82,9 @@ interface FeedRepository {
     /** 视频背景音乐名称（来自官方 tag 接口的 bgm 标签）；无 BGM 或接口失败时为 null。 */
     suspend fun videoBgm(video: VideoItem): String? = null
 
+    /** 视频话题标签（官方 tag 接口，排除 bgm 条目）；失败或离线返回空列表。 */
+    suspend fun videoTags(video: VideoItem): List<String> = emptyList()
+
     /** 实时在线人数文案（如「9.4万+」「239」），来自官方 /x/player/online/total；失败为 null。 */
     suspend fun onlineCount(video: VideoItem): String? = null
 
