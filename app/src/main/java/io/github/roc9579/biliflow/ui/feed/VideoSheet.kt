@@ -12,6 +12,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
@@ -87,6 +88,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -213,7 +215,8 @@ private val CommentDivider = Color.White.copy(alpha = 0.07f)
 
 /**
  * 合并后的视频信息 / 评论底部面板（原视频详情面板 + 评论面板合一）：
- * - 顶部居中「简介 | 评论」双页签（15sp + 浅粉下划线，上下间距收窄），右侧关闭；评论排序胶囊另起一行放在页签下方；
+ * - 顶部居中「简介 | 评论」双页签（15sp + 浅粉下划线，贴近顶部横杠），右侧关闭；评论排序胶囊另起一行放在页签下方；
+ * - 面板与简介卡片采用 Liquid Glass 玻璃质感：半透暖粉深色渐变底 + 顶部高光描边 + 半透白渐变卡片；
  * - 面板支持向下拖拽（视频随面板一起下移）与向右横滑关闭，均带跟手位移、动量投射与弹簧回弹；
  * - 简介页签按 B 站视频详情编排，并以浅底圆角卡片分区：作者 / 标题 / 统计（发布时间精确到分钟、人头图标 + 在看人数、BV 号与转载声明）
  *   → 简介正文 + 小号紧凑标签 → 点赞 / 不喜欢 / 投币 / 收藏 / 分享 → 合集 / 选集 → 相关推荐；
@@ -831,7 +834,27 @@ fun VideoSheet(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(IosSheetShape)
-                        .background(CommentBackground)
+                        // Liquid Glass 面板：半透暖粉深色渐变 + 顶部镜面高光描边，下拉时可透出下方视频
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to Color(0xFF3A2B3E).copy(alpha = 0.90f),
+                                    0.28f to Color(0xFF241A29).copy(alpha = 0.92f),
+                                    1.0f to Color(0xFF140F18).copy(alpha = 0.95f)
+                                )
+                            )
+                        )
+                        .border(
+                            width = 0.8.dp,
+                            brush = Brush.verticalGradient(
+                                listOf(
+                                    Color.White.copy(alpha = 0.30f),
+                                    Color.White.copy(alpha = 0.06f),
+                                    Color.Transparent
+                                )
+                            ),
+                            shape = IosSheetShape
+                        )
                         // 列表滚动与面板下拉联动：滚到第一条后继续下拉即可拖动并关闭面板
                         .nestedScroll(sheetNestedScroll)
                         // 抬手兜底：零速度松手等未触发 fling 的情况也能及时回弹 / 关闭
@@ -850,15 +873,15 @@ fun VideoSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(26.dp)
+                            .height(14.dp)
                             .then(handleDragModifier),
                         contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(width = 36.dp, height = 4.dp)
+                                .size(width = 34.dp, height = 4.dp)
                                 .clip(RoundedCornerShape(2.dp))
-                                .background(Color.White.copy(alpha = 0.24f))
+                                .background(Color.White.copy(alpha = 0.34f))
                         )
                     }
 
@@ -866,7 +889,7 @@ fun VideoSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(36.dp)
+                            .height(28.dp)
                             .then(handleDragModifier)
                             .padding(horizontal = 12.dp)
                     ) {
@@ -971,13 +994,22 @@ fun VideoSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 1.dp, bottom = 5.dp),
+                            .padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(Color.White.copy(alpha = 0.07f))
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.White.copy(alpha = 0.11f), Color.White.copy(alpha = 0.05f))
+                                    )
+                                )
+                                .border(
+                                    width = 0.6.dp,
+                                    color = Color.White.copy(alpha = 0.10f),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
                                 .padding(2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -1064,7 +1096,7 @@ fun VideoSheet(
                         else -> LazyColumn(
                             state = listState,
                             modifier = Modifier.weight(1f).fillMaxWidth(),
-                            contentPadding = PaddingValues(top = 2.dp, bottom = 12.dp)
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 12.dp)
                         ) {
                             items(comments, key = { it.id }) { comment ->
                                 val isOwn = (ownMid > 0L && comment.mid == ownMid) || comment.author == "我"
@@ -1776,7 +1808,7 @@ private fun VideoIntroContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 4.dp, end = 4.dp, top = 5.dp, bottom = 8.dp)
+                            .padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = 8.dp)
                     ) {
                         if (intro.desc.isNotEmpty()) {
                             Text(
@@ -1798,7 +1830,12 @@ private fun VideoIntroContent(
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(6.dp))
-                                            .background(Color.White.copy(alpha = 0.07f))
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .border(
+                                                width = 0.5.dp,
+                                                color = Color.White.copy(alpha = 0.07f),
+                                                shape = RoundedCornerShape(6.dp)
+                                            )
                                             .padding(horizontal = 9.dp, vertical = 4.dp)
                                     ) {
                                         Text(text = tag, color = CommentMuted, fontSize = 11.sp, maxLines = 1)
@@ -1908,12 +1945,28 @@ private fun IntroCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val shape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color.White.copy(alpha = 0.045f)),
+            .clip(shape)
+            // 玻璃卡片：半透白渐变 + 顶部高光边，与面板玻璃底融合
+            .background(
+                Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.White.copy(alpha = 0.105f),
+                        1.0f to Color.White.copy(alpha = 0.035f)
+                    )
+                )
+            )
+            .border(
+                width = 0.7.dp,
+                brush = Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = 0.18f), Color.White.copy(alpha = 0.035f))
+                ),
+                shape = shape
+            ),
         content = content
     )
 }
@@ -1921,7 +1974,7 @@ private fun IntroCard(
 /** 视频统计信息区：播放 / 弹幕 / 发布时间（精确到分钟）/ 人头图标 + 在看人数，下行 BV 号与转载声明。 */
 @Composable
 private fun IntroMetaBlock(video: VideoItem, intro: VideoIntroData) {
-    Column(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 5.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 2.dp)) {
         // 第一行：播放 / 弹幕 / 发布时间 / 实时在看（窄屏自动换行）
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
