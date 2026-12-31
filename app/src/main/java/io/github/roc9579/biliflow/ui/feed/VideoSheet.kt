@@ -971,7 +971,7 @@ fun VideoSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 3.dp, bottom = 0.dp),
+                            .padding(start = 16.dp, end = 16.dp, top = 1.dp, bottom = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
@@ -1776,7 +1776,7 @@ private fun VideoIntroContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 8.dp)
+                            .padding(start = 4.dp, end = 4.dp, top = 5.dp, bottom = 8.dp)
                     ) {
                         if (intro.desc.isNotEmpty()) {
                             Text(
@@ -1921,7 +1921,7 @@ private fun IntroCard(
 /** 视频统计信息区：播放 / 弹幕 / 发布时间（精确到分钟）/ 人头图标 + 在看人数，下行 BV 号与转载声明。 */
 @Composable
 private fun IntroMetaBlock(video: VideoItem, intro: VideoIntroData) {
-    Column(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 8.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 5.dp)) {
         // 第一行：播放 / 弹幕 / 发布时间 / 实时在看（窄屏自动换行）
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
