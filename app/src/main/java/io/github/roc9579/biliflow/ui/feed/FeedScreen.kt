@@ -251,6 +251,10 @@ fun FeedScreen(
     var sourceSwitchPlaceholder by remember { mutableStateOf(false) }
     /** 已加载刷流缓存：切换 Tab 先命中缓存；历史 / 稍后再看 / 收藏始终实时请求不入缓存 */
     val feedCache = remember { LinkedHashMap<FeedKey, List<VideoItem>>() }
+    /** 正式来源卡片（推荐 / 关注 / 热门 各自一页）：离开时保存列表、页码、停留视频、离开瞬间画面帧与播放态，切回原样恢复 */
+    val sourceCards = remember { mutableMapOf<FeedSource, SourceCardState>() }
+    /** 切回卡片时若离开前处于暂停态，本次加载完成后保持暂停，不擅自开始播放 */
+    var pauseAfterCardRestore by remember { mutableStateOf(false) }
     /** 返回上层刷流时恢复的现场，命中后直接还原列表与滚动位置，不重新请求 */
     var restoringSnapshot by remember { mutableStateOf<FeedSnapshot?>(null) }
     var feedBackStack by remember { mutableStateOf<List<FeedSnapshot>>(emptyList()) }
@@ -579,8 +583,9 @@ fun FeedScreen(
         }
         val key = currentFeedKey()
         val isCustom = customFeed != null
-        // 切换前所在的正式来源键（lastSource / lastWasCustom 还未被覆盖），用于保存离开时的页索引
+        // 切换前所在的正式来源键（lastSource / lastWasCustom 还未被覆盖），用于保存离开时的页索引与卡片现场
         val previousKey: FeedKey? = if (!lastWasCustom) FeedKey.Source(lastSource) else null
+        val previousSource: FeedSource? = if (!lastWasCustom) lastSource else null
         // 切换方向：+1 新页从右侧滑入（更靠右的标签 / 进入临时刷流），-1 从左侧滑入，0 原地刷新
         val direction = when {
             !feedLoadedOnce -> 0
@@ -645,7 +650,29 @@ fun FeedScreen(
             // 当前真正正在看的视频（而非列表第一条），作为旧页底图信息
             val prevVideo = feedItems.getOrNull(currentPage)
             feedDir = direction
-            val list = feedCache[key] ?: try {
+            // 离开正式来源卡片：先抓下当前真实画面帧，连列表 / 页码 / 停留视频 / 播放态一起存成卡片现场
+            val prevFrame = captureCurrentFrame()
+            if (previousSource != null) {
+                prevVideo?.let { prev ->
+                    rememberVideoProgress(
+                        prev.id,
+                        controller.player.currentPosition,
+                        controller.player.duration.takeIf { it > 0L } ?: 0L
+                    )
+                    storeLastFrame(prev.id, prevFrame)
+                }
+                sourceCards[previousSource] = SourceCardState(
+                    items = feedItems,
+                    loadedPage = loadedPage,
+                    index = currentPage,
+                    frame = prevFrame ?: prevVideo?.let { lastFrames[it.id] },
+                    wasPlaying = controller.player.playWhenReady
+                )
+            }
+            // 切回已访问过的卡片：直接用离开时的现场恢复（列表 / 页码 / 停留视频），不请求网络、不显示虚化占位；
+            // 首次进入该来源才走缓存或首屏请求
+            val card = if (!isCustom && previousSource != null) sourceCards[source] else null
+            val list = card?.items ?: feedCache[key] ?: try {
                 fetchPage(1)
             } catch (e: Exception) {
                 val message = e.message ?: "内容加载失败"
@@ -659,40 +686,37 @@ fun FeedScreen(
             if (list != null) {
                 // 保存旧来源停留页 + 当前视频的精确进度与画面帧，切回来时回到同一视频同一位置
                 previousKey?.let { feedIndexMemory[it] = currentPage }
-                val frame = captureCurrentFrame()
-                prevVideo?.let { prev ->
-                    rememberVideoProgress(
-                        prev.id,
-                        controller.player.currentPosition,
-                        controller.player.duration.takeIf { it > 0L } ?: 0L
-                    )
-                    storeLastFrame(prev.id, frame)
-                }
-                // 回到该来源上次停留的视频（首次进入为第一条）；搜索结果指定了目标视频时优先定位到它
+                outgoingVideo = prevVideo
+                outgoingFrame = prevFrame ?: prevVideo?.let { lastFrames[it.id] }
+                showOutgoingBackdrop = outgoingFrame != null || prevVideo != null
+                // 回到卡片不播虚化占位：视频层直接用卡片离开瞬间的画面帧接管，首帧就绪后无缝接上
+                sourceSwitchPlaceholder = card == null
+                feedEnter.snapTo(1f)
+                // 卡片现场优先（含已加载的多页），首次进入才回落到缓存 / 第一条
                 val scrollTarget = pendingScrollVideoId
                     ?.let { id -> list.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
                 val targetIndex = scrollTarget
-                    ?: (if (key is FeedKey.Source) feedIndexMemory[key] else null)
+                    ?: (card?.index ?: (if (key is FeedKey.Source) feedIndexMemory[key] else null))
                         ?.coerceIn(0, (list.size - 1).coerceAtLeast(0))
                     ?: 0
+                val targetVideo = list.getOrNull(targetIndex)
+                // 把离开时的画面帧登记到目标视频：切回瞬间显示「离开时那一帧」，
+                // 播放器后台按记住的播放地址 / 进度接管同一视频，首帧渲染完成前画面不跳变
+                if (card?.frame != null && targetVideo != null) storeLastFrame(targetVideo.id, card.frame)
+                pauseAfterCardRestore = card?.wasPlaying == false
                 // 提前把新页当前及后一条的封面放进内存缓存，滑入瞬间占位就有图
-                prefetchCovers(listOfNotNull(list.getOrNull(targetIndex), list.getOrNull(targetIndex + 1)))
+                prefetchCovers(listOfNotNull(targetVideo, list.getOrNull(targetIndex + 1)))
                 // 关键顺序：先抓当前视频帧 → 新页移到屏外并替换列表（同一帧生效，画面连续）→ 弹簧推入。
                 // 旧页退场后立刻显示的是刚抓到的真实视频帧，不是待下载的封面，因此不会黑闪或卡大图。
-                outgoingVideo = prevVideo
-                outgoingFrame = frame
-                showOutgoingBackdrop = frame != null || prevVideo != null
-                sourceSwitchPlaceholder = true
-                feedEnter.snapTo(1f)
                 feedItems = list
-                loadedPage = 1
+                loadedPage = card?.loadedPage ?: 1
                 scrollPagerTo(targetIndex)
                 pendingScrollVideoId = null
                 notice = null
                 // 胶囊与内容在同一帧开始运动，避免「胶囊先到、内容后到」的割裂感
                 pillSource = source
                 // 即将播放的那条（不是列表第一条）若还没解析过地址则异步预解析，不阻塞整页滑入动画
-                val first = list.getOrNull(targetIndex)
+                val first = targetVideo
                 if (first != null && first.localResId == null && first.bvid.isNotEmpty() &&
                     !prefetchCache.containsKey(first.id)
                 ) {
@@ -1023,6 +1047,10 @@ fun FeedScreen(
                 author = "@${video.author}",
                 cacheKeyPrefix = "${base.bvid}_${video.cid}"
             )
+            if (pauseAfterCardRestore) {
+                pauseAfterCardRestore = false
+                controller.player.pause()
+            }
             return@LaunchedEffect
         }
         // 命中预加载 / ViewModel playUrl 缓存直接起播；失败只换 mediaItem 重试一次
@@ -1061,6 +1089,11 @@ fun FeedScreen(
             }
         } else {
             notice = "无法获取该视频的播放地址"
+        }
+        // 切回卡片时若离开前是暂停态：加载接管后立即保持暂停
+        if (pauseAfterCardRestore) {
+            pauseAfterCardRestore = false
+            controller.player.pause()
         }
     }
 
@@ -1605,8 +1638,12 @@ fun FeedScreen(
                     .fillMaxSize()
                     .background(Color.Black)
                     .graphicsLayer {
+                        // 卡片切换：旧卡片以较慢速度反向退场并轻微缩小，新卡片整页滑入覆盖，层次更像两张独立卡片
                         val progress = (1f - feedEnter.value).coerceIn(0f, 1f)
-                        translationX = -feedDir * progress * size.width * 0.22f
+                        translationX = -feedDir * progress * size.width * 0.30f
+                        val scale = 1f - 0.05f * progress
+                        scaleX = scale
+                        scaleY = scale
                     }
             ) {
                 val frame = outgoingFrame
@@ -2866,6 +2903,15 @@ private data class FeedSnapshot(
     val items: List<VideoItem>,
     val loadedPage: Int,
     val scrollIndex: Int
+)
+
+/** 一张正式来源卡片的现场：切回时按原列表 / 页码 / 停留视频 / 离开瞬间画面帧 / 播放态恢复，不重载、不丢进度。 */
+private data class SourceCardState(
+    val items: List<VideoItem>,
+    val loadedPage: Int,
+    val index: Int,
+    val frame: ImageBitmap?,
+    val wasPlaying: Boolean
 )
 
 /** 本次会话内某条视频的播放现场：再次滑回 / 切回来源时直接复用地址、画质与精确进度，不重新加载。 */
