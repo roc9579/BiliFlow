@@ -159,6 +159,37 @@ class PlayerController(
     val loadAspect: StateFlow<Float> = _loadAspect.asStateFlow()
 
     /**
+     * 相邻页预览播放器（第二路 ExoPlayer，静音、独立 TextureView）：常驻预播「下一张卡片」——
+     * 上下滑时下一页就是真实视频画面（抖音式双缓冲），落定后主播放器从预览进度无缝接管。
+     * 与主播放器共用同一磁盘缓存 key（[buildMediaSource]），预载过的字节直接命中，仅多一路解码。
+     */
+    val previewPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
+        volume = 0f
+        repeatMode = Player.REPEAT_MODE_OFF
+    }
+    /** 预览层当前承载的视频 id（null 表示未加载）；界面据此判断预览画面属于哪一页 */
+    var previewVideoId: String? = null
+        private set
+    private var previewKey: String = ""
+    /** 预览层在屏外时只预解码首帧（首帧渲染后自动暂停，停在第 0 帧）；滑过半页后才恢复播放 */
+    private var previewPauseOnFirstFrame = true
+    private val _previewFirstFrame = MutableStateFlow(false)
+    val previewFirstFrameRendered: StateFlow<Boolean> = _previewFirstFrame.asStateFlow()
+    private val previewListener = object : Player.Listener {
+        override fun onRenderedFirstFrame() {
+            _previewFirstFrame.value = true
+            Log.d(TAG, "preview firstFrame key=$previewKey pos=${previewPlayer.currentPosition}")
+            if (previewPauseOnFirstFrame) {
+                previewPauseOnFirstFrame = false
+                runCatching { previewPlayer.pause() }
+            }
+        }
+        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            Log.w(TAG, "preview playerError key=$previewKey code=${error.errorCodeName}: ${error.message}")
+        }
+    }
+
+    /**
      * 本次加载是否已有可展示的画面。切条时先置 false，界面据此用封面占位盖在播放层之上；
      * 只有 [Player.Listener.onRenderedFirstFrame] 真正把首帧渲染到当前 Surface 后才置 true 撤下占位。
      * 不依赖 READY / PLAYING：预加载命中时可能先 READY 但新 TextureView 还没出画面。
@@ -220,6 +251,7 @@ class PlayerController(
 
     init {
         player.addListener(listener)
+        previewPlayer.addListener(previewListener)
         startTicker()
         Log.d(
             TAG,
@@ -231,7 +263,8 @@ class PlayerController(
     }
 
     /** 当前存活的 ExoPlayer 总数（主 1 + 未释放的预载实例）；应始终 ≤ [PlaybackTuning.maxActivePlayers]。 */
-    fun activePlayerCount(): Int = 1 + preloadPlayers.count { it != null }
+    fun activePlayerCount(): Int =
+        1 + (if (previewVideoId != null) 1 else 0) + preloadPlayers.count { it != null }
 
     /** 当前正在加载 / 缓冲的预载路数（已 stop 的槽位不计）。 */
     fun preloadRunningCount(): Int = preloadKeys.count { it != null }
@@ -614,12 +647,76 @@ class PlayerController(
         syncProgress()
     }
 
+    /**
+     * 预播一条视频（静音，无媒体会话归属）：同一条已在预览则忽略。
+     * 与主播放器共用 cacheKey / 磁盘缓存，切到该页时主播放器首帧前仍由预览层实时画面顶着。
+     */
+    fun previewStreams(
+        videoId: String,
+        streams: PlayStreams,
+        cacheKey: String,
+        title: String = "",
+        author: String = "",
+        startPositionMs: Long = 0L
+    ) {
+        if (previewVideoId == videoId && previewKey == cacheKey && previewPlayer.mediaItemCount > 0) return
+        previewVideoId = videoId
+        previewKey = cacheKey
+        _previewFirstFrame.value = false
+        previewPauseOnFirstFrame = true
+        val start = SystemClock.uptimeMillis()
+        runCatching {
+            previewPlayer.stop()
+            previewPlayer.setMediaSource(buildMediaSource(streams, title, author, cacheKey))
+            if (startPositionMs > 0L) previewPlayer.seekTo(startPositionMs)
+            previewPlayer.prepare()
+            previewPlayer.playWhenReady = true
+        }.onSuccess {
+            Log.d(
+                TAG,
+                "preview LOAD video=$videoId key=$cacheKey costMs=${SystemClock.uptimeMillis() - start} " +
+                    "players=${activePlayerCount()} tier=${tuning.tier.label}"
+            )
+        }.onFailure {
+            previewVideoId = null
+            previewKey = ""
+        }
+    }
+
+    /** 手指拖过半页（即将进入该页）：预览层从首帧起播，画面先动起来，主播放器随后无缝接管 */
+    fun resumePreview() {
+        if (previewVideoId == null) return
+        previewPauseOnFirstFrame = false
+        runCatching {
+            if (!previewPlayer.isPlaying) previewPlayer.play()
+        }
+    }
+
+    /** 预览层当前播放进度：主播放器接管同一视频时从这里续上，画面时间连续不跳 */
+    fun previewPositionMs(): Long = runCatching { previewPlayer.currentPosition }.getOrDefault(0L)
+
+    /** 停止并清空预览层（列表末尾 / 进入小窗 / 离开刷流） */
+    fun stopPreview() {
+        if (previewVideoId == null && previewPlayer.mediaItemCount == 0) return
+        previewVideoId = null
+        previewKey = ""
+        previewPauseOnFirstFrame = true
+        _previewFirstFrame.value = false
+        runCatching {
+            previewPlayer.stop()
+            previewPlayer.clearMediaItems()
+        }
+        Log.d(TAG, "preview STOP players=${activePlayerCount()}")
+    }
+
     fun release() {
         tickerJob?.cancel()
         preloadStartJob?.cancel()
         pendingPreloads = emptyList()
         player.removeListener(listener)
         player.release()
+        previewPlayer.removeListener(previewListener)
+        runCatching { previewPlayer.release() }
         for (i in 0 until MAX_PRELOAD_SLOTS) {
             runCatching { preloadPlayers[i]?.release() }
             preloadPlayers[i] = null

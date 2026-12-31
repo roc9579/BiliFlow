@@ -18,6 +18,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -82,6 +84,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -118,6 +122,7 @@ import io.github.roc9579.biliflow.data.model.PlayStreams
 import io.github.roc9579.biliflow.data.model.QualityOption
 import io.github.roc9579.biliflow.data.model.SeasonEpisode
 import io.github.roc9579.biliflow.data.model.VideoItem
+import io.github.roc9579.biliflow.player.DeviceTier
 import io.github.roc9579.biliflow.player.PlaybackProgress
 import io.github.roc9579.biliflow.player.PlaybackState
 import io.github.roc9579.biliflow.player.PlayerController
@@ -145,6 +150,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.koin.compose.koinInject
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -179,6 +185,8 @@ fun FeedScreen(
     /** 本次加载的新视频真实宽高比（0 = 尚未回调）；只用于校准布局，不直接驱动排版 */
     val loadAspect by controller.loadAspect.collectAsState()
     val firstFrameReady by controller.firstFrameRendered.collectAsState()
+    /** 相邻页预览层（第二路静音播放器）是否已渲染出首帧 */
+    val previewFirstFrame by controller.previewFirstFrameRendered.collectAsState()
 
     var source by remember {
         mutableStateOf(
@@ -244,10 +252,20 @@ fun FeedScreen(
     var tripleCharge by remember { mutableFloatStateOf(0f) }
     var tripleCharging by remember { mutableStateOf(false) }
     var showAuthorSheet by remember { mutableStateOf<AuthorTarget?>(null) }
+    /** 合并面板的评论页签是否展开（提前声明：切源手势需要读取它判断是否在面板打开态） */
+    var showComments by remember { mutableStateOf(false) }
     // 来源 / 临时刷流切换：整页水平弹簧滑动；切换瞬间抓取当前视频帧作为旧页冻结底图，
     // 新页带内容从对应方向滑入覆盖并在其上方轻微视差，全程不露黑底、不闪清晰封面
     val feedEnter = remember { Animatable(0f) }
     var feedDir by remember { mutableIntStateOf(0) }
+    // 推荐 / 关注 / 热门 三张来源卡片：横向 1:1 跟手拖动（0 表示未拖动）
+    var sourceDragPx by remember { mutableFloatStateOf(0f) }
+    var sourceDragTarget by remember { mutableStateOf<FeedSource?>(null) }
+    var sourceDragDir by remember { mutableIntStateOf(0) }
+    var sourceDragProgress by remember { mutableFloatStateOf(0f) }
+    var sourceDragSwitching by remember { mutableStateOf(false) }
+    /** 预览层负责的页索引（通常是 settledPage + 1）：主播放器接管当前页后才前移 */
+    var previewPage by remember { mutableIntStateOf(1) }
     var feedSwitching by remember { mutableStateOf(false) }
     var showOutgoingBackdrop by remember { mutableStateOf(false) }
     var feedLoadedOnce by remember { mutableStateOf(false) }
@@ -308,6 +326,12 @@ fun FeedScreen(
     var playbackVideoId by remember { mutableStateOf<String?>(null) }
     /** 每个视频最近一次离开时的画面帧：返回该视频时作为占位帧，视觉上像从未离开 */
     val lastFrames = remember { mutableStateMapOf<String, ImageBitmap>() }
+    /**
+     * 首帧级占位：每条视频的第一帧真实画面（未访问过的来源首条由后台 MediaMetadataRetriever 预取，
+     * 已访问的由播放首帧 / 切走冻结帧补齐）。切源、跟手切源、相邻页占位优先用它——
+     * 构图与真实视频完全一致（同一宽高比、同一画面），不再用模糊的 16:9 封面裁切。
+     */
+    val firstFrames = remember { mutableStateMapOf<String, ImageBitmap>() }
     /** 从历史 / 稍后再看 / 收藏夹卡片进入刷流时记录入口，返回时先回到卡片页而不是主页 */
     var libraryReturn by remember { mutableStateOf<CustomFeedSpec?>(null) }
     /** 个人内容卡片页退出后，等 push 收回动画结束再唤出侧边栏（避免底层视频流视差冲突） */
@@ -355,6 +379,38 @@ fun FeedScreen(
                     .build()
             )
         }
+    }
+
+    /**
+     * 后台抓取一条视频的首帧（1/3 屏宽小图）作为首帧级占位：先用已解析的 videoUrl 走
+     * [android.media.MediaMetadataRetriever]（仅读首帧关键帧，不建解码器 / Player），
+     * 失败或本地示例直接返回 null，由封面占位兜底。不阻塞主线程、不影响播放。
+     */
+    suspend fun grabFirstFrame(video: VideoItem, streams: PlayStreams?): ImageBitmap? {
+        if (firstFrames.containsKey(video.id)) return null
+        val url = streams?.videoUrl?.takeIf { it.isNotEmpty() } ?: return null
+        val bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val retriever = android.media.MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(url, mapOf("Referer" to "https://www.bilibili.com/"))
+                    val frame = retriever.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: return@runCatching null
+                    val w = 360
+                    val h = (frame.height * w / frame.width.coerceAtLeast(1)).coerceAtLeast(1)
+                    val scaled = android.graphics.Bitmap.createScaledBitmap(frame, w, h, true)
+                    if (scaled !== frame) frame.recycle()
+                    scaled.asImageBitmap()
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }.getOrNull()
+        }
+        if (bitmap != null) {
+            firstFrames[video.id] = bitmap
+            Log.d(TAG_PERF, "firstFrameGrab video=${video.id} size=${bitmap.width}x${bitmap.height}")
+        }
+        return bitmap
     }
 
     /**
@@ -598,6 +654,77 @@ fun FeedScreen(
         source = next
     }
 
+    /** 运行时读取的最新值，避免 pointerInput 闭包过期 */
+    val canSwipeSource by rememberUpdatedState(
+        if (customFeed != null || feedSwitching || showDrawer || showSearch || showLibrary != null ||
+            showComments || captionExpanded || showQuickActions || showAccountSheet || showAuthorSheet != null
+        ) false else true
+    )
+    val loggedInState by rememberUpdatedState(activeRepository.isLoggedIn)
+    // 推荐 / 关注 / 热门 三张卡片：水平 1:1 跟手拖动（Initial 阶段观察，横向为主才消费；
+    // 竖向滑动不消费交回 VerticalPager，点击/长按也不受影响）
+    val sourceSwipeModifier = Modifier.pointerInput(source, activeRepository.isLoggedIn) {
+        val widthPx = size.width.toFloat().coerceAtLeast(1f)
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (!canSwipeSource) return@awaitEachGesture
+            var decided = 0
+            var dir = 0
+            var target: FeedSource? = null
+            var startedAt = SystemClock.uptimeMillis()
+            var lastDx = 0f
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) {
+                    if (decided == 1 && target != null) {
+                        val progress = abs(lastDx) / widthPx
+                        val elapsed = (SystemClock.uptimeMillis() - startedAt).coerceAtLeast(1L)
+                        val speed = lastDx * 1000f / elapsed
+                        if (progress > 0.22f || abs(speed) > 680f) {
+                            // 松手过阈值：冻结当前位置，交给 selectSource → feedEnter 从当前进度接续
+                            sourceDragProgress = progress.coerceIn(0f, 1f)
+                            sourceDragTarget = target
+                            sourceDragDir = dir
+                            sourceDragSwitching = true
+                            selectSource(target)
+                        } else {
+                            scope.launch {
+                                val anim = Animatable(sourceDragPx)
+                                anim.animateTo(0f, IosMotion.TabSpring) { sourceDragPx = value }
+                                sourceDragTarget = null
+                            }
+                        }
+                    }
+                    break
+                }
+                val dx = change.position.x - down.position.x
+                val dy = change.position.y - down.position.y
+                if (decided == 0) {
+                    if (abs(dx) > viewConfiguration.touchSlop || abs(dy) > viewConfiguration.touchSlop) {
+                        // 竖向为主：不消费，交回 VerticalPager 翻页
+                        if (abs(dy) > abs(dx)) break
+                        val d = if (dx < 0f) 1 else -1
+                        val next = FeedSource.entries.getOrNull(source.ordinal + d) ?: break
+                        // 关注流需要登录：不允许横滑进入，交回（点击时再走登录引导）
+                        if (next == FeedSource.FOLLOWING && !loggedInState) break
+                        decided = 1
+                        dir = d
+                        target = next
+                        startedAt = SystemClock.uptimeMillis()
+                    }
+                }
+                if (decided == 1) {
+                    change.consume()
+                    lastDx = dx.coerceIn(-widthPx, widthPx)
+                    sourceDragTarget = target
+                    sourceDragDir = dir
+                    sourceDragPx = lastDx
+                }
+            }
+        }
+    }
+
     LaunchedEffect(source, accountVersion, customFeed) {
         activeRepository = repository
         if (accountVersion != lastAccountVersion) {
@@ -657,6 +784,8 @@ fun FeedScreen(
                                 vm.playUrl(first, 0L, settings.defaultQuality)?.let { streams ->
                                     prefetchCache = prefetchCache + (first.id to streams)
                                     streams.aspectRatio.takeIf { it > 0f }?.let { knownAspects[first.id] = it }
+                                    // 首帧级占位：后台抓首条真实首帧，切源 / 横拖时卡片直接显示真实画面
+                                    grabFirstFrame(first, streams)
                                 }
                             }
                         }
@@ -733,11 +862,20 @@ fun FeedScreen(
                 // 保存旧来源停留页 + 当前视频的精确进度与画面帧，切回来时回到同一视频同一位置
                 previousKey?.let { feedIndexMemory[it] = currentPage }
                 outgoingVideo = prevVideo
-                outgoingFrame = prevFrame ?: prevVideo?.let { lastFrames[it.id] }
+                outgoingFrame = prevFrame ?: prevVideo?.let { lastFrames[it.id] ?: firstFrames[it.id] }
                 showOutgoingBackdrop = outgoingFrame != null || prevVideo != null
                 // 回到卡片不播虚化占位：视频层直接用卡片离开瞬间的画面帧接管，首帧就绪后无缝接上
                 sourceSwitchPlaceholder = card == null
-                feedEnter.snapTo(1f)
+                // 横向跟手拖动松手后接续：新页从「当前拖动进度」继续滑入，不回到 1 重新开始
+                val dragSeed = if (sourceDragSwitching) sourceDragProgress else 0f
+                feedEnter.snapTo(1f - dragSeed)
+                if (sourceDragSwitching) {
+                    sourceDragSwitching = false
+                    sourceDragTarget = null
+                    sourceDragDir = 0
+                    sourceDragProgress = 0f
+                    sourceDragPx = 0f
+                }
                 // 卡片现场优先（含已加载的多页），首次进入才回落到缓存 / 第一条
                 val scrollTarget = pendingScrollVideoId
                     ?.let { id -> list.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
@@ -809,7 +947,6 @@ fun FeedScreen(
     var likedIds by remember { mutableStateOf(emptySet<String>()) }
     // 本次会话内手动点过赞 / 取消赞的视频：避免稍后返回的 view 统计覆盖本地乐观计数
     var locallyToggledLikes by remember { mutableStateOf(emptySet<String>()) }
-    var showComments by remember { mutableStateOf(false) }
     /** 合并面板当前页签：双击 / 评论按钮打开评论页签，点标题 / 简介 / 展开 / 选集打开简介页签 */
     var sheetTab by remember { mutableStateOf(VideoSheetTab.Intro) }
     // 面板纵向拖拽位移（px）：由 VideoSheet 实时回传，让视频随面板下拉一起下移，跟手不脱节
@@ -1081,8 +1218,10 @@ fun FeedScreen(
             )
             return@LaunchedEffect
         }
-        // 本次会话内看过的视频：直接复用上次的播放地址 / 画质与精确进度
-        val memory = if (partCid == 0L) playbackMemory[video.id] else null
+        // 预览层（第二路静音播放器）正承载该视频：主播放器从预览当前进度接管，画面时间连续
+        val fromPreview = partCid == 0L && controller.previewVideoId == base.id
+        // 本次会话内看过的视频：直接复用上次的播放地址 / 画质与精确进度（预览接管时不走记忆分支）
+        val memory = if (partCid == 0L && !fromPreview) playbackMemory[video.id] else null
         val remembered = memory?.streams
         if (remembered != null) {
             qualityOptions = remembered.qualities
@@ -1118,9 +1257,15 @@ fun FeedScreen(
                 partCid = partCid,
                 speed = playbackSpeed,
                 qn = settings.defaultQuality,
-                startPositionMs = if (partCid > 0L) 0L else settings.savedProgress(base.bvid)
-                    .takeIf { it > 5_000L && (base.durationSec <= 0 || it < base.durationSec * 900L) }
-                    ?: 0L,
+                startPositionMs = if (partCid > 0L) {
+                    0L
+                } else if (fromPreview) {
+                    controller.previewPositionMs()
+                } else {
+                    settings.savedProgress(base.bvid)
+                        .takeIf { it > 5_000L && (base.durationSec <= 0 || it < base.durationSec * 900L) }
+                        ?: 0L
+                },
                 remembered = prefetchCache[video.id],
                 title = video.title,
                 author = "@${video.author}",
@@ -1156,6 +1301,61 @@ fun FeedScreen(
             pauseAfterCardRestore = false
             controller.player.pause()
         }
+    }
+
+    // 相邻页预览层：常驻静音预播「下一张卡片」。上下滑时下一页就是真实视频画面（抖音式双缓冲），
+    // 落定后主播放器从预览进度接管；与主播放器共用磁盘缓存，仅多一路解码。
+    val previewVideo = feedItems.getOrNull(previewPage)
+    LaunchedEffect(previewPage, previewVideo?.id, feedItems.size, pipMode) {
+        val pv = previewVideo
+        if (pv == null || pipMode || pv.localResId != null || pv.bvid.isEmpty() ||
+            controller.tuning.tier == DeviceTier.LOW
+        ) {
+            controller.stopPreview()
+            return@LaunchedEffect
+        }
+        val streams = prefetchCache[pv.id] ?: try {
+            vm.playUrl(pv, 0L, settings.defaultQuality)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (streams == null) {
+            controller.stopPreview()
+            return@LaunchedEffect
+        }
+        if (!prefetchCache.containsKey(pv.id)) {
+            prefetchCache = (prefetchCache + (pv.id to streams)).toList().takeLast(8).toMap()
+        }
+        streams.aspectRatio.takeIf { it > 0f }?.let { knownAspects[pv.id] = it }
+        controller.previewStreams(
+            videoId = pv.id,
+            streams = streams,
+            cacheKey = "${pv.bvid}_${pv.cid}_${streams.currentQn}",
+            title = pv.title,
+            author = "@${pv.author}"
+        )
+    }
+
+    // 手指拖过半页（currentPage 已切到预览页）：预览层从首帧起播，画面跟手动起来
+    LaunchedEffect(pagerState.currentPage, pagerState.settledPage, previewVideo?.id) {
+        val pv = previewVideo ?: return@LaunchedEffect
+        if (pagerState.currentPage != pagerState.settledPage && controller.previewVideoId == pv.id) {
+            controller.resumePreview()
+        }
+    }
+
+    // 预览层前移时机：它负责的页被主播放器接管（主层首帧就绪）后才移到下一页；
+    // 在此之前预览层继续显示已落定页的实时画面，避免落定瞬间退回占位。
+    val mainPageReady = firstFrameReady && controller.firstFrameRendered.value &&
+        playbackVideoId == currentVideo?.id
+    LaunchedEffect(pagerState.settledPage, mainPageReady, feedItems.size, feedSwitching) {
+        if (feedSwitching) return@LaunchedEffect
+        val next = pagerState.settledPage + 1
+        if (previewPage == next) return@LaunchedEffect
+        if (previewPage == pagerState.settledPage && !mainPageReady) return@LaunchedEffect
+        previewPage = next
     }
 
     /** 手动切档：重新请求同一 qn 的公开播放地址，并从当前进度续播，不跳回开头。 */
@@ -1353,8 +1553,11 @@ fun FeedScreen(
             controller.cancelPreload()
             return@LaunchedEffect
         }
+        // 预览层（MID / HIGH）已经用第二路播放器实时解码「下一页」并写入同一磁盘缓存，
+        // 预载池只需预载后面第 2 条，避免两路重复解码同一视频
+        val previewOwnsNext = controller.tuning.tier != DeviceTier.LOW
         val nextItems = listOfNotNull(
-            feedItems.getOrNull(currentPage + 1),
+            if (!previewOwnsNext) feedItems.getOrNull(currentPage + 1) else null,
             feedItems.getOrNull(currentPage + 2)
         ).filter { it.localResId == null && it.bvid.isNotEmpty() && it.id != currentVideo?.id }
         if (nextItems.isEmpty()) {
@@ -1408,6 +1611,16 @@ fun FeedScreen(
         if (firstFrameReady && controller.firstFrameRendered.value && playbackVideoId == currentVideo?.id) {
             sourceSwitchPlaceholder = false
             Log.d(TAG_PERF, "placeholderWithdraw video=${currentVideo?.id} tier=${controller.tuning.tier.label}")
+            // 首帧级占位库：当前视频还没有首帧图时，抓一张当前画面存起来（供回看 / 切源 / 横拖卡片复用）
+            val current = currentVideo
+            if (current != null && !firstFrames.containsKey(current.id)) {
+                scope.launch {
+                    val frame = captureCurrentFrame()
+                    if (frame != null && !firstFrames.containsKey(current.id)) {
+                        firstFrames[current.id] = frame
+                    }
+                }
+            }
             // 切源总耗时：点击胶囊 → 切回卡片贴快照 / 新来源加载 → 首帧渲染完成
             if (cardSwitchStartedAtMs > 0L) {
                 val totalMs = SystemClock.uptimeMillis() - cardSwitchStartedAtMs
@@ -1708,6 +1921,7 @@ fun FeedScreen(
                     scaleY = scale
                     translationX = size.width * (0.06f * drawerFraction - 0.30f * pushWeight)
                 }
+                .then(sourceSwipeModifier)
         ) {
         // 切换来源时的旧页冻结底图：直接绘制切换瞬间抓到的真实视频帧（与旧页最后一帧一致）。
         // 采用与上下滑一致的「整页轨道」语义：新页（含共享视频层）从目标侧 1:1 推入，
@@ -1719,7 +1933,7 @@ fun FeedScreen(
                     .background(Color.Black)
                     .graphicsLayer {
                         val progress = (1f - feedEnter.value).coerceIn(0f, 1f)
-                        translationX = -feedDir * progress * size.width
+                        translationX = -feedDir * progress * size.width + sourceDragPx
                     }
             ) {
                 val frame = outgoingFrame
@@ -1769,7 +1983,8 @@ fun FeedScreen(
                         } else Modifier
                     )
                     .graphicsLayer {
-                        translationX = feedDir * feedEnter.value * size.width
+                        // 横向切源跟手位移 + 切源推入位移：顶栏固定不动，内容区整体平移
+                        translationX = feedDir * feedEnter.value * size.width + sourceDragPx
                         translationY = -pagerState.currentPageOffsetFraction * size.height
                     }
             ) {
@@ -1802,7 +2017,7 @@ fun FeedScreen(
                         val settledReady = firstFrameReady && controller.firstFrameRendered.value &&
                             playbackVideoId == currentVideo?.id
                         if (!settledReady) {
-                            val resumeFrame = currentVideo?.let { lastFrames[it.id] }
+                            val resumeFrame = currentVideo?.let { lastFrames[it.id] ?: firstFrames[it.id] }
                             if (resumeFrame != null) {
                                 Box(Modifier.fillMaxSize().background(Color.Black)) {
                                     Image(
@@ -1840,6 +2055,40 @@ fun FeedScreen(
             }
         }
 
+        // 相邻页预览层（第二路静音 Player + 独立 TextureView，放在主视频层之上、Pager 之下）：
+        // 位置 = 该页在 Pager 轨道上的自然位置；首帧就绪才绘制，未就绪时由页内占位兜底。
+        if (!pipMode && previewVideo != null) {
+            val pvAspect = (knownAspects[previewVideo.id] ?: layoutAspect).takeIf { it > 0f } ?: (16f / 9f)
+            val pvFitW = minOf(w, h * pvAspect)
+            val pvFitH = pvFitW / pvAspect
+            val previewLayerReady = previewFirstFrame && controller.previewVideoId == previewVideo.id
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    // graphicsLayer 必须在 background 之前：alpha=0 时连黑底一起隐藏，
+                    // 否则黑底画在图层外始终实心，会把下层主视频整屏盖黑
+                    .graphicsLayer {
+                        translationX = feedDir * feedEnter.value * size.width + sourceDragPx
+                        translationY = (previewPage - pagerState.currentPage - pagerState.currentPageOffsetFraction) *
+                            size.height
+                        // 常驻不重建 TextureView：未出首帧前整体透明，由页内占位兜底；就绪后显示实时画面
+                        alpha = if (previewLayerReady) 1f else 0f
+                    }
+                    .background(Color.Black)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(width = pvFitW, height = pvFitH)
+                ) {
+                    VideoPlayer(
+                        player = controller.previewPlayer,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+
         // 1. 分页层只承载透明手势区、相邻页封面、弹幕与交互 UI，绝不放 PlayerView
         VerticalPager(
             state = pagerState,
@@ -1849,9 +2098,7 @@ fun FeedScreen(
                 .fillMaxSize()
                 // 推荐 / 关注 / 热门切换：新页带内容从目标方向整页推入覆盖旧页，不淡出、不缩放
                 .graphicsLayer {
-                    translationX = if (feedEnter.value > 0.001f) {
-                        feedDir * feedEnter.value * size.width
-                    } else 0f
+                    translationX = feedDir * feedEnter.value * size.width + sourceDragPx
                     alpha = 1f
                 }
         ) { page ->
@@ -1862,11 +2109,15 @@ fun FeedScreen(
             // 视觉页：与共享视频层负责的页一致（跨过半页即切到新页），当前页透明透出共享视频层，
             // 其余页用冻结帧 / 封面占位；落定前后同一页的身份不变，画面不跳
             val isVisualPage = page == visualPage
+            // 预览层已接管该页画面（预览页 + 预览首帧就绪）时，页内同样透明不画占位，透出下层预览视频
+            val previewCoversPage = page == previewPage && previewVideo?.id != null &&
+                previewFirstFrame && controller.previewVideoId == previewVideo?.id
+            val hidesContent = isVisualPage || previewCoversPage
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    // 当前视觉页透明以透出下方唯一的共享 PlayerView；相邻页用黑底 + 封面接管拖动过程
-                    .background(if (isVisualPage && !pipMode) Color.Transparent else Color.Black)
+                    // 当前视觉页透明以透出下方共享 PlayerView；预览页透明以透出预览层；其余页黑底 + 占位
+                    .background(if (hidesContent && !pipMode) Color.Transparent else Color.Black)
                     .background(
                         Brush.verticalGradient(
                             0f to Color.Black.copy(alpha = 0.42f),
@@ -1915,6 +2166,8 @@ fun FeedScreen(
                             )
                         }
                     }
+                } else if (previewCoversPage && !pipMode) {
+                    // 预览层已提供该页的实时画面：页内只保留 UI（下方文案 / 右侧栏），不画占位
                 } else if (!pipMode) {
                     // 相邻页（手指拖动过程中滑入 / 滑出的那一页）：与共享视频层保持同一构图，
                     // 按该页视频宽高比放进居中 fit 框（冻结帧优先、已预取的清晰封面兜底），
@@ -1929,7 +2182,7 @@ fun FeedScreen(
                                 .align(Alignment.Center)
                                 .size(width = pageFitWidth, height = pageFitHeight)
                         ) {
-                            val frame = currentVideo?.let { lastFrames[it.id] }
+                            val frame = currentVideo?.let { lastFrames[it.id] ?: firstFrames[it.id] }
                             if (frame != null) {
                                 Image(
                                     bitmap = frame,
@@ -2492,6 +2745,68 @@ fun FeedScreen(
                         .navigationBarsPadding()
                         // 与屏幕最下方留出一段区域（抖音式），避开系统手势区
                         .padding(bottom = h * 0.030f)
+                )
+            }
+        }
+
+        // 三张来源卡片横向跟手拖动：目标卡片层（推荐 / 关注 / 热门 的相邻一张）跟随手指 1:1 进入；
+        // 卡片画面优先用该源首条的「首帧级」画面（与真实视频构图一致），其次离开时的冻结帧，最后清晰封面
+        val dragCardTarget = sourceDragTarget
+        if (dragCardTarget != null) {
+            val snap = sourceCards[dragCardTarget]
+            val cachedList = feedCache[FeedKey.Source(dragCardTarget)]
+            val targetItem = snap?.items?.getOrNull(snap.index ?: 0) ?: cachedList?.firstOrNull()
+            val targetId = snap?.bvid?.takeIf { it.isNotEmpty() } ?: targetItem?.id
+            val cardFrame = targetId?.let { firstFrames[it] ?: lastFrames[it] } ?: snap?.frame
+            val cardAspect = (targetId?.let { knownAspects[it] } ?: layoutAspect).takeIf { it > 0f } ?: (16f / 9f)
+            val cardFitW = minOf(w, h * cardAspect)
+            val cardFitH = cardFitW / cardAspect
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { translationX = sourceDragPx + sourceDragDir * size.width }
+            ) {
+                Box(Modifier.fillMaxSize().background(Color.Black))
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(width = cardFitW, height = cardFitH)
+                ) {
+                    if (cardFrame != null) {
+                        Image(
+                            bitmap = cardFrame,
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        val cover = targetItem?.coverUrl.orEmpty()
+                        if (cover.isNotBlank()) {
+                            AsyncImage(
+                                model = cover,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(
+                                Modifier.fillMaxSize().background(
+                                    Brush.verticalGradient(listOf(Color(0xFF251D29), Color(0xFF100C13)))
+                                )
+                            )
+                        }
+                    }
+                }
+                // 与页面一致的顶部 / 底部压暗渐变，保证顶栏与文案可读
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(
+                            0f to Color.Black.copy(alpha = 0.42f),
+                            0.18f to Color.Transparent,
+                            0.74f to Color.Transparent,
+                            1f to Color.Black.copy(alpha = 0.52f)
+                        )
+                    )
                 )
             }
         }

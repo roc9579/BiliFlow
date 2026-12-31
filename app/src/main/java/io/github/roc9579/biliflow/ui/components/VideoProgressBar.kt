@@ -1,5 +1,6 @@
 package io.github.roc9579.biliflow.ui.components
 
+import android.os.SystemClock
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -63,6 +64,8 @@ import io.github.roc9579.biliflow.R
 import io.github.roc9579.biliflow.player.PlaybackProgress
 import io.github.roc9579.biliflow.ui.theme.BiliFlowTokens
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -84,10 +87,14 @@ fun VideoProgressBar(
     progress: PlaybackProgress,
     onSeek: (Long) -> Unit,
     boosted: Boolean = false,
+    /** 视频帧率：长按精细调节时把时间换算成帧号显示（默认 30fps） */
+    fps: Int = 30,
     horizontalPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     var dragging by remember { mutableStateOf(false) }
+    /** 长按进入帧级精细调节：拖动灵敏度降为 [FineSeekScale]，气泡同时显示毫秒与帧号 */
+    var fineMode by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
 
     val duration = progress.durationMs.coerceAtLeast(0L)
@@ -162,30 +169,61 @@ fun VideoProgressBar(
                     .height(trackTouchHeight)
                     .pointerInput(duration) {
                         val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                        val touchSlop = viewConfiguration.touchSlop
+                        val longPressMs = viewConfiguration.longPressTimeoutMillis.coerceAtLeast(280L)
                         fun fractionAt(x: Float) = (x / widthPx).coerceIn(0f, 1f)
                         awaitEachGesture {
                             val down = awaitFirstDown()
                             down.consume()
                             dragging = true
+                            fineMode = false
                             dragFraction = fractionAt(down.position.x)
                             var finished = false
+                            var longPressArmed = true
+                            var fineAnchorX = down.position.x
+                            var fineAnchorFraction = dragFraction
+                            var lastX = down.position.x
+                            var downAt = SystemClock.uptimeMillis()
                             while (!finished) {
-                                val event = awaitPointerEvent()
+                                // 手指静止时不会有指针事件：长按窗口用超时等待，超时且未移动即进入精细模式
+                                val event = if (!fineMode && longPressArmed) {
+                                    val remain = (longPressMs - (SystemClock.uptimeMillis() - downAt)).coerceAtLeast(1L)
+                                    withTimeoutOrNull(remain) { awaitPointerEvent() }
+                                } else {
+                                    awaitPointerEvent()
+                                }
+                                if (event == null) {
+                                    fineMode = true
+                                    fineAnchorX = lastX
+                                    fineAnchorFraction = dragFraction
+                                    continue
+                                }
                                 val change = event.changes.firstOrNull { it.id == down.id }
                                 if (change == null) {
                                     finished = true
                                     continue
                                 }
+                                lastX = change.position.x
+                                if (!fineMode && longPressArmed && abs(lastX - down.position.x) > touchSlop) {
+                                    longPressArmed = false
+                                }
                                 // 拖动过程只更新预览时间与滑块，不真正 seek，避免反复缓冲
-                                dragFraction = fractionAt(change.position.x)
+                                dragFraction = if (fineMode) {
+                                    // 帧级精细调节：整条轨道对应 1/FineSeekScale 的时长，每像素约 1 帧
+                                    (fineAnchorFraction + (lastX - fineAnchorX) / widthPx * FineSeekScale)
+                                        .coerceIn(0f, 1f)
+                                } else {
+                                    fractionAt(lastX)
+                                }
                                 change.consume()
                                 if (change.changedToUp() || !change.pressed) {
-                                    // 抬手时统一跳转：点击即定位，拖动即落到松手位置
+                                    // 抬手时统一跳转：点击即定位，拖动即落到松手位置（精细调节同样在松手时 seek）
                                     if (duration > 0L) onSeek((dragFraction * duration).toLong())
                                     finished = true
                                 }
                             }
                             dragging = false
+                            fineMode = false
                         }
                     },
                 contentAlignment = Alignment.CenterStart
@@ -278,12 +316,18 @@ fun VideoProgressBar(
                         )
                     }
 
-                    // 上方时间气泡（跟随滑块，边界内收敛）
-                    val bubbleHalf = (bubbleFontSize.value * 1.9f).dp
+                    // 上方时间气泡（跟随滑块，边界内收敛）；长按精细模式追加毫秒与帧号
+                    val bubbleText = if (fineMode) {
+                        val ms = (fraction * duration).toLong()
+                        "${formatDurationMs(ms)} · 帧 ${frameIndex(ms, fps)}"
+                    } else {
+                        formatDuration((fraction * duration).toLong())
+                    }
+                    val bubbleHalf = (bubbleFontSize.value * (if (fineMode) 4.6f else 1.9f)).dp
                     val bubbleX = (maxWidth * fraction - bubbleHalf)
                         .coerceIn(0.dp, (maxWidth - bubbleHalf * 2f).coerceAtLeast(0.dp))
                     Text(
-                        text = formatDuration((fraction * duration).toLong()),
+                        text = bubbleText,
                         color = Color.White,
                         fontSize = bubbleFontSize,
                         fontWeight = FontWeight.Bold,
@@ -401,6 +445,29 @@ private fun NyanCatSprite(frames: List<ImageBitmap>, modifier: Modifier = Modifi
             dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
             filterQuality = FilterQuality.None
         )
+    }
+}
+
+/** 长按精细调节的灵敏度：整条轨道对应总时长的 8%（约每像素 1 帧）。 */
+private const val FineSeekScale = 0.08f
+
+/** 帧号（从 0 开始）：按视频帧率把毫秒换算为帧索引。 */
+private fun frameIndex(ms: Long, fps: Int): Int {
+    val f = fps.coerceIn(1, 120)
+    return ((ms.coerceAtLeast(0L) * f) / 1000L).toInt()
+}
+
+/** mm:ss.SSS：精细调节气泡显示到毫秒。 */
+private fun formatDurationMs(ms: Long): String {
+    val total = ms.coerceAtLeast(0L)
+    val hours = total / 3600000L
+    val minutes = (total % 3600000L) / 60000L
+    val seconds = (total % 60000L) / 1000L
+    val millis = total % 1000L
+    return if (hours > 0L) {
+        "%d:%02d:%02d.%03d".format(hours, minutes, seconds, millis)
+    } else {
+        "%02d:%02d.%03d".format(minutes, seconds, millis)
     }
 }
 
