@@ -15,8 +15,8 @@ android {
         applicationId = "io.github.roc9579.biliflow"
         minSdk = 26
         targetSdk = 36
-        versionCode = 44
-        versionName = "0.27.0"
+        versionCode = 45
+        versionName = "0.28.0"
     }
 
     // 发布签名密钥通过环境变量注入（GitHub Actions 从仓库 Secrets 读取），密钥不入库；

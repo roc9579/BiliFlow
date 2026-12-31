@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -26,10 +25,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Size
@@ -143,21 +140,8 @@ fun VideoPlaceholder(
                         )
                     )
             )
-        } else {
-            Box(
-                modifier = Modifier
-                    .size(64.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.08f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = video?.author?.trim()?.take(1)?.ifEmpty { "B" } ?: "B",
-                    color = Color.White.copy(alpha = 0.72f),
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
         }
+        // 无封面时只保留深色渐变底色：不再画「圆圈 + 字母 B」兜底，
+        // 避免启动时三点加载动画背后透出一个静态 B 图标
     }
 }

@@ -21,15 +21,15 @@
 
 ## 2. 架构硬约束（最高优先级，违反即不验收）
 
-1. **播放器实例固定且运行期绝不重建**（v0.27.0 起取代原「唯一 ExoPlayer / 唯一 PlayerView」约束）：App 级 `PlayerController` 持有 3 个固定物理槽位（主播放 / 预览 = 下一张卡片 / 保留 = 上一张主卡片），每个槽位绑定一个常驻 `PlayerView`（`TextureView`），由 App 单例持有、与前台 `PlaybackService` 共用媒体会话。禁止在 Composable 内创建 Player、发网络请求、用局部 `remember` 存播放状态。
-2. 切页 / 切源优先**角色互换（零重载）**：待播视频已由预览槽位或保留槽位承载时，直接把它升级为主槽位（同一路 ExoPlayer 与已渲染首帧的 TextureView 直接成为主画面，不 `setMediaSource` / `prepare` / 重建视图）；旧主槽位静音暂停转为保留槽位，原保留槽位清空转为预览槽位。只有目标未被任何槽位承载（首次进入未预热来源 / 低端机禁用预览 / 槽位出错）时才回退到主槽位 `setMediaSource` 重新加载，且绝不新建 ExoPlayer 或 PlayerView。
+1. **播放器实例固定且运行期绝不重建**（v0.27.0 起取代原「唯一 ExoPlayer / 唯一 PlayerView」约束；v0.28.0 扩展来源待命槽位）：App 级 `PlayerController` 持有 5 个固定物理槽位（主播放 / 预览 = 下一张卡片 / 保留 = 上一张主卡片 / 2 个来源待命 = 推荐 / 关注 / 热门中另两张来源卡片的当前视频），每个槽位绑定一个常驻 `PlayerView`（`TextureView`），由 App 单例持有、与前台 `PlaybackService` 共用媒体会话。低端机只使用前 3 个槽位（`standbySlots = 0`）。禁止在 Composable 内创建 Player、发网络请求、用局部 `remember` 存播放状态。
+2. 切页 / 切源优先**角色互换（零重载）**：待播视频已由预览槽位、保留槽位或来源待命槽位承载时，直接把它升级为主槽位（同一路 ExoPlayer 与已渲染首帧的 TextureView 直接成为主画面，不 `setMediaSource` / `prepare` / 重建视图）；切源时新主槽位在页面滑入动画启动前完成升级，旧主槽位带着已解码画面与精确进度原样变成该来源的新待命槽位，配合 `PageCardSnapshot` / `SourceCardOverlay` 让视频、文案与右侧栏在过渡开始时即全部就绪。只有目标未被任何槽位承载（首次进入未预热来源 / 低端机禁用预览与待命 / 槽位出错）时才回退到主槽位 `setMediaSource` 重新加载，且绝不新建 ExoPlayer 或 PlayerView。
 3. `playUrl` 在 ViewModel 内用 `Map<bvid_cid_qn, PlayStreams>` 缓存（key 含 bvid / cid / 清晰度），回滑同一视频不得再次请求；`prefetchPlayUrls()` 预取下一页地址。
 4. 所有交互状态外置到 `FeedViewModel`，用显式状态机 `Idle / Loading / Playing / Paused / Error`；Composable 只读状态、只发事件（`onTap` / `onDoubleTap` / `onLike` / `onPageChanged`）。
 5. 手势阈值与状态迁移写成**不依赖 Compose 的纯 Kotlin 类**，便于单测。
 6. `VerticalPager` 设置 `beyondBoundsPageCount = 1`，并预取下一页 `playUrl`。
 7. `onDestroy` 是 Player 与 MediaSession 的唯一释放点，避免解码器泄漏。
 
-> **落地说明（v0.27.0，取代 v0.19.0 的单实例说明）**：3 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留）由 App 级单例 `PlayerController` 持有，`player` / `previewPlayer` 是按角色索引计算的只读属性；`PlaybackService`（`MediaSessionService`）监听 `controller.mainSlot`，角色互换后把媒体会话改绑到新的主播放器（只重建会话、绝不重建播放器）。中端 / 高端启用预览与保留两个槽位（`PlaybackTuning.previewSlots = 2`），低端关闭（`previewSlots = 0`，只用主槽位，行为与旧的单播放器一致）。另有按设备分级懒创建的无 Surface 静音预载播放器只负责把后续视频开头写入共享磁盘缓存（见 §3）；启动预取还会把其它来源首条开头字节预热进同一磁盘缓存（不新建播放器）。
+> **落地说明（v0.28.0，取代 v0.19.0 的单实例说明与 v0.27.0 三槽位说明）**：中高端 5 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留 / 2 来源待命）由 App 级单例 `PlayerController` 持有，`player` / `previewPlayer` 是按角色索引计算的只读属性；`PlaybackService`（`MediaSessionService`）监听 `controller.mainSlot`，角色互换后把媒体会话改绑到新的主播放器（只重建会话、绝不重建播放器）。中端 / 高端 `previewSlots = 2`、`standbySlots = 2`（`maxActivePlayers` = MID 6 / HIGH 7），低端均为 0（只用主槽位，行为与旧的单播放器一致）。另有按设备分级懒创建的无 Surface 静音预载播放器只负责把后续视频开头写入共享磁盘缓存（见 §3）；启动预取还会把其它来源首条开头字节预热进同一磁盘缓存并解码到两个来源待命槽位（不新建播放器），切源时直接角色互换。
 
 ---
 
@@ -40,14 +40,14 @@
 | 抖音策略 | 含义                                                 | 本项目实现                                                                                                                                                   |
 | ---- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 预加载  | 播当前时提前下后续 3–5 条，单条约 800KB；缓冲 ≥15s 启动、<5s 停止，不抢当前带宽 | `DefaultPreloadManager` + `TargetPreloadStatusControl`：**下一条预载 5s、上一条 3s、隔两条只选轨、隔四条只 prepare**；动态流必须用 PreloadManager，不用只线性预载下一个的 `PreloadConfiguration` |
-| 预渲染  | 提前解码渲染下一视频，首帧当封面                                   | 预览槽位独立静音播放器预解码「下一张卡片」首帧（首帧后暂停、拖过半页起播），切页 / 切源直接把该槽位升级为主播放器（角色互换，零重载，见 §2）；上一张主卡片留在保留槽位，翻回 / 切回刚离开的来源同样直接互换 |
+| 预渲染  | 提前解码渲染下一视频，首帧当封面                                   | 预览槽位预解码「下一张卡片」首帧（首帧后暂停、拖过半页起播），2 个来源待命槽位分别预解码推荐 / 关注 / 热门中另两张来源卡片当前视频到首帧（静音暂停）；切页 / 切源在页面滑入前直接把对应槽位升级为主播放器（角色互换，零重载，见 §2），配合快照还原的文案 / 右侧栏实现全页无感切换 |
 | 播放提前 | 手指抬起、下页将要露出时就起播，不等滑动停止 | 手指拖动跨过半页（`currentPage` 变化）即触发 `onPageChanged`，不等 `settledPage`；惯性阶段只认最终落定页，页面底图 / 占位仍以稳定页为准 |
 | 异步调用 | 切页播放器操作不阻塞主线程                                      | `setMediaItem` / `prepare` 由 Player 线程处理，不在 Composable 主线程同步执行                                                                                          |
 | 封面图  | 非黑首帧当封面，杜绝黑白屏                                      | B 站封面 Coil 加载 + 模糊背景层，首帧出后淡入                                                                                                                            |
 
 **关键**：`DefaultPreloadManager` 必须与 ExoPlayer 使用**同一个 Builder** 构建，才能共享底层组件。
 
-> **落地说明（v0.27.0）**：本项目未接入 `DefaultPreloadManager`，而是用按设备分级懒创建的无声预载 ExoPlayer + `SimpleCache`（LRU 256MB，按 `bvid_cid_qn` 稳定 key）把后续视频开头约 12s 写入共享磁盘缓存；3 槽位角色互换（主 / 预览 / 保留）让切页、翻回、切回刚离开的来源都零重载；启动时并行预取其它来源首屏、首条 playUrl、首条首帧级占位图，并把首条开头字节预热进磁盘缓存。竖向滑动相邻页展示预览槽位实时画面 / 冻结帧 / 首帧级占位，避免闪清晰大图。
+> **落地说明（v0.28.0）**：本项目未接入 `DefaultPreloadManager`，而是用按设备分级懒创建的无声预载 ExoPlayer + `SimpleCache`（LRU 256MB，按 `bvid_cid_qn` 稳定 key）把后续视频开头约 12s 写入共享磁盘缓存；固定槽位角色互换（主 / 预览 / 保留 / 2 来源待命）让切页、翻回、切源与切回刚离开的来源都零重载；启动时并行预取其它来源首屏、首条 playUrl、首条首帧级占位图，并把首条开头字节预热进磁盘缓存。竖向滑动相邻页展示预览槽位实时画面 / 冻结帧 / 首帧级占位，避免闪清晰大图。
 
 横屏中长视频：模糊封面/当前帧铺底 + 中间完整 16:9 画面（沉浸模式开关），不硬裁切；竖屏短视频直接填满。弹幕用 Compose `Canvas` 自绘时间轴引擎，不引老旧重库。
 
@@ -136,7 +136,7 @@ fun FeedScreen(vm: FeedViewModel) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        // 步骤6：PlayerView 按固定槽位常驻（v0.27.0：主 / 预览 / 保留三槽位绑定各自 PlayerView），
+        // 步骤6：PlayerView 按固定槽位常驻（v0.28.0：中高端 5 槽位 = 主 / 预览 / 保留 / 2 来源待命，各自绑定常驻 TextureView），
         // Pager 翻页 / 切源优先角色互换，不换视图、不重建 Player
         // 恢复操作：若 attach 异常，先 detach 旧父布局再重新 attach，勿 new PlayerView
         AndroidView(

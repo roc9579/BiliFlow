@@ -13,8 +13,10 @@ enum class DeviceTier(val label: String) {
 /**
  * 低端机播放降载策略（纯数据，可在单测中直接断言各档上限）。
  *
- * 约束（v0.27.0 起）：播放槽位固定为 1 主 + [previewSlots] 个预览 / 保留槽位（三角色互换，实例不重建），
- * 低端 0 个（仅主槽位）；预载路只写共享磁盘缓存，不参与渲染；低端最多 1 路预载，滑动 / fling 期间释放
+ * 约束（v0.28.0 起）：播放槽位固定为 1 主 + [previewSlots] 个预览 / 保留槽位 + [standbySlots] 个来源待命槽位
+ * （角色互换，实例不重建）；待命槽位常驻解码相邻来源的当前视频首帧，切源时直接升级为主播放，
+ * 实现抖音式「视频 / 文案 / 右侧栏均已就绪」的无感切换；低端 0 个待命 / 预览槽位（仅主槽位）。
+ * 预载路只写共享磁盘缓存，不参与渲染；低端最多 1 路预载，滑动 / fling 期间释放
  * 预载 Player，回到空闲且主播放器缓冲达标后再按需重建。
  * 缓冲水位：当前视频前方缓冲 ≥ [preloadMinBufferedAheadMs] 才启动预载，< [preloadStopAheadMs] 立即停。
  */
@@ -29,6 +31,11 @@ data class PlaybackTuning(
      * 中高端 2（预览 = 下一张卡片，保留 = 上一张主卡片；两个槽位与主槽位三角色互换）。
      */
     val previewSlots: Int = 0,
+    /**
+     * 相邻来源常驻待命槽位数量（v0.28.0）：低端 0，中高端 2（推荐 / 关注 / 热门 中除当前来源外的两张卡片）。
+     * 每个待命槽位静音暂停在已解码首帧，切源时与主槽位直接角色互换，不 setMediaSource / 不 prepare。
+     */
+    val standbySlots: Int = 0,
     /** 预载 Player 的 LoadControl 缓冲上下限（毫秒）：低端收紧，避免抢占主播放器带宽与 IO。 */
     val preloadMinBufferMs: Int,
     val preloadMaxBufferMs: Int,
@@ -53,8 +60,8 @@ data class PlaybackTuning(
     /** 一次最多预取多少张封面进 Coil 内存缓存。 */
     val prefetchCoverLimit: Int
 ) {
-    /** 设备分级允许同时存在的 ExoPlayer 总数上限：主槽位 + 预览 / 保留槽位 + 预载路。 */
-    val maxActivePlayers: Int get() = 1 + previewSlots + preloadSlots
+    /** 设备分级允许同时存在的 ExoPlayer 总数上限：主槽位 + 预览 / 保留 + 来源待命槽位 + 预载路。 */
+    val maxActivePlayers: Int get() = 1 + previewSlots + standbySlots + preloadSlots
 
     /** 与 [coverTargetHeightPx] 成 16:9 的封面请求宽度（B 站封面主体为 16:9）。 */
     val coverRequestWidthPx: Int get() = (coverTargetHeightPx * 16 / 9).coerceAtLeast(1)
@@ -123,8 +130,9 @@ object DeviceTuning {
                 memoryClassMb = memoryClassMb,
                 lowRamDevice = lowRamDevice,
                 preloadSlots = 1,
-                // 低端机只用主槽位：禁用下一张预览与上一张保留（省解码器与内存）
+                // 低端机只用主槽位：禁用下一张预览、上一张保留与来源待命槽位（省解码器与内存）
                 previewSlots = 0,
+                standbySlots = 0,
                 preloadMinBufferMs = 6_000,
                 preloadMaxBufferMs = 8_000,
                 // 低端机缓冲水位门槛更低（8s 启动 / 3s 立即停），必要时预载一路都不跑
@@ -146,8 +154,9 @@ object DeviceTuning {
                 memoryClassMb = memoryClassMb,
                 lowRamDevice = lowRamDevice,
                 preloadSlots = 1,
-                // 中端启用预览 + 保留两个互换槽位（切源 / 翻页零重载）
+                // 中端启用预览 + 保留 + 两个来源待命槽位（三张来源卡片常驻已解码首帧，切源零重载）
                 previewSlots = 2,
+                standbySlots = 2,
                 preloadMinBufferMs = 8_000,
                 preloadMaxBufferMs = 12_000,
                 // 中端：当前视频前方缓冲 ≥15s 才启动预载，<5s 立即停
@@ -168,6 +177,7 @@ object DeviceTuning {
                 lowRamDevice = lowRamDevice,
                 preloadSlots = 2,
                 previewSlots = 2,
+                standbySlots = 2,
                 preloadMinBufferMs = 12_000,
                 preloadMaxBufferMs = 16_000,
                 // 高端：同样 ≥15s 启动、<5s 立即停，不抢当前视频带宽
