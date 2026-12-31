@@ -129,6 +129,9 @@ class PlayerController(
     /** 切页 → 首帧的计时起点与当前加载标签（只用于日志观测，不影响播放逻辑）。 */
     private var loadStartedAtMs = 0L
     private var loadLabel = ""
+    /** 主播放器当前加载的视频流地址（供进度条长按帧预览后台取帧；本地示例为空） */
+    var currentVideoUrl: String = ""
+        private set
     /** 主 Player 当前承载的稳定缓存 key：预载门控会跳过它，避免把正在播的视频再预载一遍。 */
     private var currentMainKey = ""
 
@@ -278,6 +281,7 @@ class PlayerController(
         cancelPreload()
         currentMainKey = ""
         loadLabel = "local"
+        currentVideoUrl = ""
         beginLoad(speed)
         player.setMediaItem(mediaItem)
         player.prepare()
@@ -307,6 +311,7 @@ class PlayerController(
         // 避免停稳后被空闲门控重新预载一遍正在播放的视频
         pendingPreloads = pendingPreloads.filterNot { it.cacheKey == cacheKey }
         loadLabel = cacheKey.ifEmpty { "no-cache" }
+        currentVideoUrl = streams.videoUrl
         beginLoad(speed, startPositionMs)
         val source = if (cacheKey.isNotEmpty()) {
             buildMediaSource(streams, title, author, cacheKey)
