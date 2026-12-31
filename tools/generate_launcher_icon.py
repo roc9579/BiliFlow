@@ -24,12 +24,12 @@ S = 2160
 OUT = 1080
 
 WHITE = (255, 255, 255, 255)
-GRAY = (233, 233, 236, 255)      # 极浅灰小电视底纹（参考官方白色版图标）
+GRAY = (236, 236, 239, 255)      # 极浅灰小电视底纹（参考官方白色版图标）
 PINK = (251, 114, 153, 255)      # B 站粉 #FB7299
 
 FONT_CANDIDATES = [
+    "C:/Windows/Fonts/comicbd.ttf",   # 圆润粗体，接近 B 站手写感字标
     "C:/Windows/Fonts/seguibl.ttf",
-    "C:/Windows/Fonts/segoeuib.ttf",
     "C:/Windows/Fonts/arialbd.ttf",
 ]
 
@@ -50,8 +50,8 @@ def load_font(size: int) -> ImageFont.FreeTypeFont:
 
 
 def draw_tv(draw: ImageDraw.ImageDraw) -> None:
-    """极浅灰小电视底纹：天线 + 圆角外框 + 眼睛 + 微笑，居中铺在字标后方。坐标基于 2160 画布。"""
-    stroke = 62
+    """极浅灰小电视底纹：大圆角外框 + 两根短天线（参考官方白色版图标的形态与比例）。坐标基于 2160 画布。"""
+    stroke = 112
 
     def thick_line(p0, p1, width=stroke):
         draw.line([p0, p1], fill=GRAY, width=width)
@@ -59,47 +59,94 @@ def draw_tv(draw: ImageDraw.ImageDraw) -> None:
         for x, y in (p0, p1):
             draw.ellipse([x - r, y - r, x + r, y + r], fill=GRAY)
 
-    # 天线（V 字）
-    thick_line((810, 560), (640, 380))
-    thick_line((1350, 560), (1520, 380))
+    # 短天线：从外框顶部向外斜伸，粗圆头
+    thick_line((860, 600), (690, 330))
+    thick_line((1300, 600), (1470, 330))
 
-    # 圆角外框
-    draw.rounded_rectangle([430, 520, 1730, 1500], radius=180, outline=GRAY, width=stroke)
-
-    # 眼睛
-    eye_r = 54
-    for cx in (800, 1360):
-        draw.ellipse([cx - eye_r, 930 - eye_r, cx + eye_r, 930 + eye_r], fill=GRAY)
-
-    # 微笑（弧线）
-    draw.arc([880, 1010, 1280, 1310], start=20, end=160, fill=GRAY, width=stroke)
+    # 大圆角外框（圆角约为高度的 24%）
+    draw.rounded_rectangle([350, 560, 1810, 1720], radius=290, outline=GRAY, width=stroke)
 
 
-def draw_wordmark(draw: ImageDraw.ImageDraw) -> None:
-    """B 站粉粗体字标：软件名 BiliFlow 横跨电视中央（参考官方白色版 bilibili 字标布局）。"""
-    text = "BiliFlow"
-    # 先按目标宽度自动挑选字号，保证字标占图标宽度约 72%
-    size = 360
-    font = load_font(size)
-    bbox = draw.textbbox((0, 0), text, font=font)
-    while bbox[2] - bbox[0] > 1560 and size > 100:
-        size -= 10
-        font = load_font(size)
-        bbox = draw.textbbox((0, 0), text, font=font)
-    w = bbox[2] - bbox[0]
-    h = bbox[3] - bbox[1]
-    x = (S - w) / 2 - bbox[0]
-    # 垂直居中在电视外框中心（y = 1010）附近
-    y = 1010 - h / 2 - bbox[1]
-    draw.text((x, y), text, font=font, fill=PINK)
+# 逐字母手写感字标参数：角度、大小、垂直偏移，让字标不那么板正
+LETTER_STYLE = [
+    ("B", -6.0, 1.05, -10),
+    ("i", 5.0, 0.96, 16),
+    ("l", -3.0, 1.04, -6),
+    ("i", 4.0, 0.96, 18),
+    ("F", -5.0, 1.06, -8),
+    ("l", 2.0, 1.02, 0),
+    ("o", -3.0, 0.98, 10),
+    ("w", 4.0, 1.02, -4),
+]
+
+
+def _render_wordmark_layer(base_size: int, tracking: int) -> Image.Image:
+    """把每个字母单独绘制、轻微旋转与错位后拼成一行，返回透明底字标图层。"""
+    font_cache: dict[int, ImageFont.FreeTypeFont] = {}
+
+    def font(px: int) -> ImageFont.FreeTypeFont:
+        if px not in font_cache:
+            font_cache[px] = load_font(px)
+        return font_cache[px]
+
+    glyphs: list[tuple[Image.Image, int]] = []
+    for ch, angle, scale, dy in LETTER_STYLE:
+        f = font(int(base_size * scale))
+        probe = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+        bbox = probe.textbbox((0, 0), ch, font=f)
+        gw = bbox[2] - bbox[0]
+        gh = bbox[3] - bbox[1]
+        pad = int(base_size * 0.35)
+        cell = Image.new("RGBA", (gw + pad * 2, gh + pad * 2), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(cell)
+        cd.text(
+            (pad - bbox[0], pad - bbox[1]), ch, font=f, fill=PINK,
+            stroke_width=max(4, int(base_size * 0.038)), stroke_fill=PINK
+        )
+        rotated = cell.rotate(angle, resample=Image.BICUBIC, expand=True)
+        glyphs.append((rotated, dy))
+
+    overlap = int(base_size * 0.62)
+    total_w = sum(g.width for g, _ in glyphs) - overlap * (len(glyphs) - 1)
+    max_h = max(g.height for g, _ in glyphs)
+    layer = Image.new("RGBA", (max(total_w, 1) + 40, max_h + 80), (0, 0, 0, 0))
+    x = 20
+    for g, dy in glyphs:
+        y = (layer.height - g.height) // 2 + dy
+        layer.alpha_composite(g, (max(x, 0), max(y, 0)))
+        x += g.width - overlap
+    return layer
+
+
+def draw_wordmark(layer: Image.Image) -> None:
+    """B 站粉艺术字标：逐字母微旋转错位的 BiliFlow，横跨电视中央并整体放大。"""
+    target_w = 1880
+    base = 380
+    word = _render_wordmark_layer(base, 0)
+    # 按目标宽度自动缩放字号
+    for _ in range(6):
+        if word.width >= target_w:
+            break
+        base = int(base * target_w / max(word.width, 1))
+        word = _render_wordmark_layer(base, 0)
+    # 若超宽则回收一点
+    while word.width > target_w and base > 120:
+        base = int(base * 0.96)
+        word = _render_wordmark_layer(base, 0)
+
+    # 以图标中心（略低于电视中心，视觉更稳）为基准居中贴上字标
+    cx, cy = S // 2, 1120
+    ox = cx - word.width // 2
+    oy = cy - word.height // 2
+    layer.alpha_composite(word, (max(ox, 0), max(oy, 0)))
 
 
 def build_content() -> Image.Image:
-    """透明底内容层：灰色电视 + 粉色字标。"""
+    """透明底内容层：浅灰电视底纹 + 粉色艺术字标。"""
     layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     draw_tv(draw)
-    draw_wordmark(draw)
+    draw_wordmark(layer)
     return layer
 
 
