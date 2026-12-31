@@ -57,8 +57,10 @@ class PlaybackTuningTest {
         assertFalse(tuning.softBlurEnabled)
         assertTrue(tuning.coverTargetHeightPx <= 2400 / 4)
         assertTrue(tuning.coverTargetHeightPx <= 480)
-        // 预载缓冲上限收紧到 8s，低于高端 16s
+        // 预载缓冲上限收紧到 8s，低于高端 16s；低端水位门槛（8s 启动 / 3s 停）低于中高端
         assertTrue(tuning.preloadMaxBufferMs <= 8_000)
+        assertTrue(tuning.preloadMinBufferedAheadMs <= 8_000)
+        assertTrue(tuning.preloadStopAheadMs < tuning.preloadMinBufferedAheadMs)
     }
 
     @Test
@@ -72,11 +74,12 @@ class PlaybackTuningTest {
     }
 
     @Test
-    fun `high tier keeps two preload slots and half-res capture`() {
+    fun `high tier keeps two preload slots and quarter-res capture`() {
         val tuning = DeviceTuning.buildTuning(DeviceTier.HIGH, 512, false, 2400)
         assertEquals(2, tuning.preloadSlots)
         assertEquals(3, tuning.maxActivePlayers)
-        assertEquals(2, tuning.freezeFrameDivisor)
+        // 冻结帧统一 1/4 下采样（≤1/4 约束），不再按 1/2 读回
+        assertEquals(4, tuning.freezeFrameDivisor)
         assertTrue(tuning.softBlurEnabled)
         assertTrue(tuning.coverTargetHeightPx <= 2400 / 2)
     }

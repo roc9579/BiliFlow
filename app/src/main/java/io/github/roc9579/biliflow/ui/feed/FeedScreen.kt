@@ -3,6 +3,7 @@ package io.github.roc9579.biliflow.ui.feed
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.util.Log
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
@@ -57,6 +58,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -251,10 +253,15 @@ fun FeedScreen(
     var sourceSwitchPlaceholder by remember { mutableStateOf(false) }
     /** 已加载刷流缓存：切换 Tab 先命中缓存；历史 / 稍后再看 / 收藏始终实时请求不入缓存 */
     val feedCache = remember { LinkedHashMap<FeedKey, List<VideoItem>>() }
-    /** 正式来源卡片（推荐 / 关注 / 热门 各自一页）：离开时保存列表、页码、停留视频、离开瞬间画面帧与播放态，切回原样恢复 */
-    val sourceCards = remember { mutableMapOf<FeedSource, SourceCardState>() }
+    /** 正式来源卡片（推荐 / 关注 / 热门 各自一页）的 PageCardSnapshot：状态 + 小尺寸视觉快照，进程内常驻、不落盘 */
+    val sourceCards = remember { mutableMapOf<FeedSource, PageCardSnapshot>() }
     /** 切回卡片时若离开前处于暂停态，本次加载完成后保持暂停，不擅自开始播放 */
     var pauseAfterCardRestore by remember { mutableStateOf(false) }
+    /** 可观测：来源卡片快照命中 / 未命中次数（切源日志与首帧日志打印，便于改前改后对比） */
+    var cardHitCount by remember { mutableIntStateOf(0) }
+    var cardMissCount by remember { mutableIntStateOf(0) }
+    /** 最近一次点击来源胶囊的时间戳：用于统计「切源 → 首帧」总耗时；0 表示没有进行中的切源 */
+    var cardSwitchStartedAtMs by remember { mutableLongStateOf(0L) }
     /** 返回上层刷流时恢复的现场，命中后直接还原列表与滚动位置，不重新请求 */
     var restoringSnapshot by remember { mutableStateOf<FeedSnapshot?>(null) }
     var feedBackStack by remember { mutableStateOf<List<FeedSnapshot>>(emptyList()) }
@@ -564,6 +571,8 @@ fun FeedScreen(
 
     fun selectSource(next: FeedSource) {
         if (customFeed == null && source == next) return
+        // 点击胶囊即开始计时：「切源 → 首帧」总耗时（含快照贴回与弹簧转场）在首帧回调里统一打印
+        if (customFeed == null && source != next) cardSwitchStartedAtMs = SystemClock.uptimeMillis()
         // 未登录点击关注流时直接引导登录，避免顶部胶囊先滑到关注再弹回推荐
         if (next == FeedSource.FOLLOWING && !activeRepository.isLoggedIn) {
             notice = "关注流需要登录后才能使用"
@@ -651,6 +660,7 @@ fun FeedScreen(
             val prevVideo = feedItems.getOrNull(currentPage)
             feedDir = direction
             // 离开正式来源卡片：先抓下当前真实画面帧，连列表 / 页码 / 停留视频 / 播放态一起存成卡片现场
+            // 抓帧本身在后台线程做 ≤1/4 下采样读回（≤120ms 超时），不阻塞主线程；低端机型 captureFrames=false 直接返回 null
             val prevFrame = captureCurrentFrame()
             if (previousSource != null) {
                 prevVideo?.let { prev ->
@@ -661,17 +671,30 @@ fun FeedScreen(
                     )
                     storeLastFrame(prev.id, prevFrame)
                 }
-                sourceCards[previousSource] = SourceCardState(
+                // 把当前卡片封成 PageCardSnapshot 存内存：列表 / 页码 / 停留视频 / 精确进度 / 画质 / 播放态 / 小尺寸视觉快照
+                sourceCards[previousSource] = PageCardSnapshot(
+                    source = previousSource,
                     items = feedItems,
                     loadedPage = loadedPage,
                     index = currentPage,
-                    frame = prevFrame ?: prevVideo?.let { lastFrames[it.id] },
-                    wasPlaying = controller.player.playWhenReady
+                    bvid = prevVideo?.bvid.orEmpty(),
+                    positionMs = controller.player.currentPosition,
+                    qn = playbackMemory[prevVideo?.id]?.currentQn ?: 0,
+                    wasPlaying = controller.player.playWhenReady,
+                    frame = prevFrame ?: prevVideo?.let { lastFrames[it.id] }
                 )
             }
-            // 切回已访问过的卡片：直接用离开时的现场恢复（列表 / 页码 / 停留视频），不请求网络、不显示虚化占位；
-            // 首次进入该来源才走缓存或首屏请求
+            // 切回已访问过的卡片：直接用离开时的 PageCardSnapshot 恢复（列表 / 页码 / 停留视频 / 视觉快照），
+            // 不重新请求首屏、不重新解析已缓存 playUrl、不抓新大帧、不重建 Player；
+            // 快照缺失（首次进入 / 进程回收）才走缓存或首屏请求，且占位只用小尺寸封面
             val card = if (!isCustom && previousSource != null) sourceCards[source] else null
+            if (card != null) cardHitCount++ else cardMissCount++
+            Log.d(
+                TAG_PERF,
+                "cardSwitch source=${source.label} hit=${card != null} frame=${card?.frame != null} " +
+                    "index=${card?.index ?: -1} bvid=${card?.bvid.orEmpty()} " +
+                    "hits=$cardHitCount misses=$cardMissCount players=${controller.activePlayerCount()}"
+            )
             val list = card?.items ?: feedCache[key] ?: try {
                 fetchPage(1)
             } catch (e: Exception) {
@@ -1015,9 +1038,10 @@ fun FeedScreen(
             playbackVideoId = base.id
             return@LaunchedEffect
         }
-        playbackVideoId = base.id
-        loadedPlaybackKey = playbackKey
+        // 先撤下首帧标记再改 playbackVideoId：避免「新视频 id + 旧 firstFrameReady=true」的瞬时组合提前撤掉占位
         controller.invalidateFirstFrame()
+        loadedPlaybackKey = playbackKey
+        playbackVideoId = base.id
         video.localResId?.let { resId ->
             controller.load(
                 MediaItem.fromUri("android.resource://${context.packageName}/$resId"),
@@ -1334,9 +1358,21 @@ fun FeedScreen(
 
     // 来源切换后的虚化占位在当前页首帧真正渲染完成后撤下；竖向滑动的下一页始终用清晰封面 / 冻结帧
     LaunchedEffect(firstFrameReady, playbackVideoId, currentVideo?.id) {
-        if (firstFrameReady && playbackVideoId == currentVideo?.id) {
+        // 同时读取 StateFlow 源值：避免 collected 值与 playbackVideoId 更新不同步时误判「首帧已出」提前撤占位
+        if (firstFrameReady && controller.firstFrameRendered.value && playbackVideoId == currentVideo?.id) {
             sourceSwitchPlaceholder = false
             Log.d(TAG_PERF, "placeholderWithdraw video=${currentVideo?.id} tier=${controller.tuning.tier.label}")
+            // 切源总耗时：点击胶囊 → 切回卡片贴快照 / 新来源加载 → 首帧渲染完成
+            if (cardSwitchStartedAtMs > 0L) {
+                val totalMs = SystemClock.uptimeMillis() - cardSwitchStartedAtMs
+                cardSwitchStartedAtMs = 0L
+                Log.d(
+                    TAG_PERF,
+                    "cardSwitch firstFrame source=${source.label} totalMs=$totalMs " +
+                        "hits=$cardHitCount misses=$cardMissCount players=${controller.activePlayerCount()} " +
+                        controller.preloadStats()
+                )
+            }
         }
     }
 
@@ -1724,7 +1760,8 @@ fun FeedScreen(
                                 },
                             onTextureView = { playerTexture = it }
                         )
-                        val settledReady = firstFrameReady && playbackVideoId == currentVideo?.id
+                        val settledReady = firstFrameReady && controller.firstFrameRendered.value &&
+                            playbackVideoId == currentVideo?.id
                         if (!settledReady) {
                             val resumeFrame = currentVideo?.let { lastFrames[it.id] }
                             if (resumeFrame != null) {
@@ -2905,13 +2942,24 @@ private data class FeedSnapshot(
     val scrollIndex: Int
 )
 
-/** 一张正式来源卡片的现场：切回时按原列表 / 页码 / 停留视频 / 离开瞬间画面帧 / 播放态恢复，不重载、不丢进度。 */
-private data class SourceCardState(
+/**
+ * 一张来源卡片的 PageCardSnapshot（进程内常驻，退出 App 即丢，不落盘）：
+ * 状态（列表含已加载多页、页码、停留页、bvid、精确进度、画质、播放态）+ 视觉快照（≤1/4 下采样小帧）。
+ * 卡片只保存状态与快照，不持有 Player / PlayerView。
+ *
+ * 恢复操作：快照缺失（首次进入该来源 / 进程被回收）时回退「小尺寸封面占位 + 缓存 playUrl 续播」，
+ * 绝不使用全尺寸大图占位，也绝不重建主 Player / PlayerView；跨会话续播仍走 watch_progress，不合并到本快照。
+ */
+private data class PageCardSnapshot(
+    val source: FeedSource,
     val items: List<VideoItem>,
     val loadedPage: Int,
     val index: Int,
-    val frame: ImageBitmap?,
-    val wasPlaying: Boolean
+    val bvid: String = "",
+    val positionMs: Long = 0L,
+    val qn: Int = 0,
+    val wasPlaying: Boolean = true,
+    val frame: ImageBitmap? = null
 )
 
 /** 本次会话内某条视频的播放现场：再次滑回 / 切回来源时直接复用地址、画质与精确进度，不重新加载。 */

@@ -15,6 +15,7 @@ enum class DeviceTier(val label: String) {
  *
  * 约束：主 Player 永远唯一；预载路只写共享磁盘缓存，不参与渲染；
  * 低端最多 1 路预载，滑动 / fling 期间释放预载 Player，回到空闲且主播放器缓冲达标后再按需重建。
+ * 缓冲水位：当前视频前方缓冲 ≥ [preloadMinBufferedAheadMs] 才启动预载，< [preloadStopAheadMs] 立即停。
  */
 data class PlaybackTuning(
     val tier: DeviceTier,
@@ -25,15 +26,17 @@ data class PlaybackTuning(
     /** 预载 Player 的 LoadControl 缓冲上下限（毫秒）：低端收紧，避免抢占主播放器带宽与 IO。 */
     val preloadMinBufferMs: Int,
     val preloadMaxBufferMs: Int,
-    /** 主播放器前方缓冲达到该值才允许启动预载，避免起播阶段与预载抢带宽。 */
+    /** 主播放器前方缓冲达到该水位（≥）才允许启动预载，避免起播阶段与预载抢带宽。 */
     val preloadMinBufferedAheadMs: Long,
+    /** 主播放器前方缓冲低于该水位（<）时立即停掉正在运行的预载，把带宽全部还给当前视频。 */
+    val preloadStopAheadMs: Long,
     /** 滑动停止后延迟多久再启动预载，避开落定动画与首帧渲染最吃资源的时刻。 */
     val preloadIdleDelayMs: Long,
     /** 滑动 / fling 期间是否直接释放预载 Player（低端 true：滑动中活跃 ExoPlayer 恒为 1）。 */
     val releasePreloadOnScroll: Boolean,
     /** 是否允许抓取 TextureView 帧作为占位底图（始终在后台线程、按 [freezeFrameDivisor] 下采样）。 */
     val captureFrames: Boolean,
-    /** 抓帧下采样分母：4 表示 1/4 分辨率（中端），2 表示 1/2（高端）；低端 captureFrames=false 不抓帧。 */
+    /** 抓帧下采样分母：统一 4 表示 1/4 分辨率（≤1/4 约束）；低端 captureFrames=false 不抓帧。 */
     val freezeFrameDivisor: Int,
     /** 内存中最多保留多少条视频的冻结帧。 */
     val maxFreezeFrames: Int,
@@ -116,7 +119,9 @@ object DeviceTuning {
                 preloadSlots = 1,
                 preloadMinBufferMs = 6_000,
                 preloadMaxBufferMs = 8_000,
-                preloadMinBufferedAheadMs = 4_000L,
+                // 低端机缓冲水位门槛更低（8s 启动 / 3s 立即停），必要时预载一路都不跑
+                preloadMinBufferedAheadMs = 8_000L,
+                preloadStopAheadMs = 3_000L,
                 preloadIdleDelayMs = 450L,
                 releasePreloadOnScroll = true,
                 // 低端机完全跳过 TextureView 读回（实测 1/4 下采样抓帧仍需数十至上百毫秒 GPU→CPU 读回），
@@ -135,7 +140,9 @@ object DeviceTuning {
                 preloadSlots = 1,
                 preloadMinBufferMs = 8_000,
                 preloadMaxBufferMs = 12_000,
-                preloadMinBufferedAheadMs = 3_500L,
+                // 中端：当前视频前方缓冲 ≥15s 才启动预载，<5s 立即停
+                preloadMinBufferedAheadMs = 15_000L,
+                preloadStopAheadMs = 5_000L,
                 preloadIdleDelayMs = 350L,
                 releasePreloadOnScroll = false,
                 captureFrames = true,
@@ -152,11 +159,14 @@ object DeviceTuning {
                 preloadSlots = 2,
                 preloadMinBufferMs = 12_000,
                 preloadMaxBufferMs = 16_000,
-                preloadMinBufferedAheadMs = 3_000L,
+                // 高端：同样 ≥15s 启动、<5s 立即停，不抢当前视频带宽
+                preloadMinBufferedAheadMs = 15_000L,
+                preloadStopAheadMs = 5_000L,
                 preloadIdleDelayMs = 250L,
                 releasePreloadOnScroll = false,
                 captureFrames = true,
-                freezeFrameDivisor = 2,
+                // 统一 1/4 下采样抓帧（≤1/4 约束），避免高分辨率读回阻塞 GPU
+                freezeFrameDivisor = 4,
                 maxFreezeFrames = 8,
                 coverTargetHeightPx = (screenH / 2.5f).toInt().coerceAtLeast(240),
                 softBlurEnabled = true,

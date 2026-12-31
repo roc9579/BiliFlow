@@ -66,6 +66,12 @@ data class PlaybackProgress(
  *   才重新启动预载，避免起播阶段与预载抢带宽 / 解码器。
  * - 恢复操作：预载路失败、被系统回收或主 Player 接管同一缓存 key 时只 stop / release 预载槽位，
  *   绝不动唯一主 Player；后续空闲时按需重建预载路即可。
+ *
+ * v0.23.0 可观测与水位控制：
+ * - 主播放器前方缓冲 ≥ [PlaybackTuning.preloadMinBufferedAheadMs] 才启动预载，
+ *   运行中一旦 < [PlaybackTuning.preloadStopAheadMs] 立即停预载（preload PAUSE event=lowBuffer），
+ *   水位恢复且空闲后自动重启；日志带 preloadStarts / preloadCancels / lowBufferStops 计数。
+ * - activePlayerCount() 恒 ≤ [PlaybackTuning.maxActivePlayers]（唯一主 Player + 分级预载路）。
  */
 class PlayerController(
     context: Context,
@@ -108,8 +114,17 @@ class PlayerController(
     private var preloadStartJob: Job? = null
     /** 启动失败的预载 key：本轮请求内不反复重试，等页面切换产生新请求或下次进入空闲再试。 */
     private val failedPreloadKeys = mutableSetOf<String>()
-    /** 门控等待日志去重：ticker 每 200ms 检查一次，只在原因变化时打印，避免刷屏。 */
+    /** 门控等待日志去重：ticker 每 200ms 检查一次，只在原因变化且间隔足够时打印，避免刷屏。 */
     private var lastGateLog = ""
+    private var lastGateLogAtMs = 0L
+
+    /** 可观测计数：预载启动 / 取消（滑动取消、低水位停止、显式取消） / 低水位停止次数。 */
+    var preloadStartCount: Int = 0
+        private set
+    var preloadCancelCount: Int = 0
+        private set
+    var lowBufferStopCount: Int = 0
+        private set
 
     /** 切页 → 首帧的计时起点与当前加载标签（只用于日志观测，不影响播放逻辑）。 */
     private var loadStartedAtMs = 0L
@@ -176,7 +191,8 @@ class PlayerController(
                 Log.d(
                     TAG,
                     "firstFrame key=$loadLabel costMs=$costMs tier=${tuning.tier.label} " +
-                        "players=${activePlayerCount()} preloadRunning=${preloadRunningCount()}"
+                        "players=${activePlayerCount()} preloadRunning=${preloadRunningCount()} " +
+                        "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount"
                 )
                 loadStartedAtMs = 0L
             }
@@ -205,6 +221,10 @@ class PlayerController(
 
     /** 当前正在加载 / 缓冲的预载路数（已 stop 的槽位不计）。 */
     fun preloadRunningCount(): Int = preloadKeys.count { it != null }
+
+    /** 可观测汇总：一行日志即可对比改前改后（供 FeedScreen 切页 / 快照日志附带）。 */
+    fun preloadStats(): String =
+        "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount lowBufferStops=$lowBufferStopCount"
 
     /** M1 内置示例资源（android.resource://）走原有路径。 */
     fun load(mediaItem: MediaItem, speed: Float = 1f) {
@@ -325,6 +345,7 @@ class PlayerController(
         preloadStartJob?.cancel()
         failedPreloadKeys.clear()
         lastGateLog = ""
+        // 主 Player 切片 / 关闭预载时调用：只停预载路，唯一主 Player 不受影响
         pausePreload(release = true, event = "cancel")
     }
 
@@ -343,10 +364,12 @@ class PlayerController(
             }
         }
         if (changed) {
+            preloadCancelCount++
             Log.d(
                 TAG,
                 "preload PAUSE event=$event release=$release players=${activePlayerCount()} " +
-                    "preloadRunning=0 limit=${tuning.maxActivePlayers} tier=${tuning.tier.label}"
+                    "preloadRunning=0 limit=${tuning.maxActivePlayers} tier=${tuning.tier.label} " +
+                    "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount"
             )
         }
     }
@@ -406,20 +429,33 @@ class PlayerController(
         val state = player.playbackState
         val ready = state == Player.STATE_READY || state == Player.STATE_ENDED
         val bufferedAhead = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+        // 缓冲水位 < preloadStopAheadMs：立即停掉正在运行的预载，把带宽全部还给当前视频
+        // 恢复操作：只 stop 预载槽位（release 与否按设备分级），主 Player 不动；水位回升后由本函数自动重启
+        if (state != Player.STATE_ENDED && bufferedAhead < tuning.preloadStopAheadMs &&
+            preloadKeys.any { it != null }
+        ) {
+            lowBufferStopCount++
+            pausePreload(release = false, event = "lowBuffer")
+            lastGateLog = ""
+        }
         val enough = state == Player.STATE_ENDED || bufferedAhead >= tuning.preloadMinBufferedAheadMs
         if (!ready || !player.playWhenReady || !enough) {
-            val gate = "state=$state play=${player.playWhenReady} ahead=$bufferedAhead"
-            if (gate != lastGateLog) {
+            val gate = "state=$state play=${player.playWhenReady} enough=$enough"
+            val now = SystemClock.uptimeMillis()
+            if (gate != lastGateLog && now - lastGateLogAtMs >= 900L) {
                 lastGateLog = gate
+                lastGateLogAtMs = now
                 Log.d(
                     TAG,
-                    "preload WAIT reason=bufferGate $gate minAhead=${tuning.preloadMinBufferedAheadMs} " +
+                    "preload WAIT reason=bufferGate $gate ahead=$bufferedAhead " +
+                        "startAhead=${tuning.preloadMinBufferedAheadMs} stopAhead=${tuning.preloadStopAheadMs} " +
                         "tier=${tuning.tier.label}"
                 )
             }
             return
         }
         lastGateLog = ""
+        lastGateLogAtMs = 0L
         val wanted = requests.take(tuning.preloadSlots).map { it.cacheKey }.toSet()
         // 不在本次请求内（或超出分级上限）的旧预载停止，多余实例立即释放
         for (i in 0 until MAX_PRELOAD_SLOTS) {
@@ -459,11 +495,13 @@ class PlayerController(
                 p.prepare()
                 p.playWhenReady = false
             }.onSuccess {
+                preloadStartCount++
                 Log.d(
                     TAG,
                     "preload START slot=$slot key=${request.cacheKey} " +
                         "costMs=${SystemClock.uptimeMillis() - start} players=${activePlayerCount()} " +
-                        "preloadRunning=${preloadRunningCount()}"
+                        "preloadRunning=${preloadRunningCount()} " +
+                        "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount"
                 )
             }.onFailure { e ->
                 // 恢复操作：预载路异常 / 被系统回收只释放该预载槽位，留待下次空闲重建；主 Player 完全不动
