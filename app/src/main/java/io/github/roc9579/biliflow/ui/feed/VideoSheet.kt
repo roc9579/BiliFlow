@@ -971,7 +971,7 @@ fun VideoSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
+                            .padding(start = 16.dp, end = 16.dp, top = 3.dp, bottom = 0.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
@@ -1736,7 +1736,7 @@ private fun VideoIntroContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 12.dp, end = 4.dp, top = 2.dp),
+                        .padding(start = 4.dp, end = 4.dp, top = 2.dp),
                     verticalAlignment = Alignment.Top
                 ) {
                     Text(
@@ -1776,7 +1776,7 @@ private fun VideoIntroContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .padding(horizontal = 4.dp, vertical = 8.dp)
                     ) {
                         if (intro.desc.isNotEmpty()) {
                             Text(
@@ -1911,7 +1911,7 @@ private fun IntroCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 3.dp)
+            .padding(horizontal = 12.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White.copy(alpha = 0.045f)),
         content = content
@@ -1921,7 +1921,7 @@ private fun IntroCard(
 /** 视频统计信息区：播放 / 弹幕 / 发布时间（精确到分钟）/ 人头图标 + 在看人数，下行 BV 号与转载声明。 */
 @Composable
 private fun IntroMetaBlock(video: VideoItem, intro: VideoIntroData) {
-    Column(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 8.dp)) {
         // 第一行：播放 / 弹幕 / 发布时间 / 实时在看（窄屏自动换行）
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1997,7 +1997,7 @@ private fun IntroAuthorRow(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onOpenAuthor() }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 4.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -2224,12 +2224,12 @@ private fun IntroCollectionBlock(
         (if (intro.activeCid > 0L) intro.parts.indexOfFirst { it.cid == intro.activeCid } else 0)
             .coerceAtLeast(0) + 1
     }
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 0.dp, vertical = 4.dp)) {
         // 分区标识：与「相关推荐」一致的浅粉竖条 + 分区名
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 2.dp),
+                .padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -2254,7 +2254,7 @@ private fun IntroCollectionBlock(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) { expanded = !expanded }
-                .padding(horizontal = 10.dp, vertical = 9.dp),
+                .padding(horizontal = 4.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
@@ -2320,7 +2320,7 @@ private fun IntroCollectionRow(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onClick() }
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(horizontal = 4.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
