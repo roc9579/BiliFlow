@@ -51,5 +51,20 @@ data class PlayStreams(
     val videoUrl: String,
     val audioUrl: String? = null,
     val currentQn: Int = 0,
-    val qualities: List<QualityOption> = emptyList()
-)
+    val qualities: List<QualityOption> = emptyList(),
+    /**
+     * 本次下发视频流的显示宽高（playurl dash.video 条目自带，0 表示未知）。
+     * 用于在 setMediaSource 之前就能确定该条视频的宽高比，切页瞬间页面布局一步到位，
+     * 不必等播放器 onVideoSizeChanged 回调，也不会回退到 16:9 造成整页重排。
+     */
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0
+) {
+    /** 宽高比（宽 / 高）；宽高未知时为 0f。 */
+    val aspectRatio: Float
+        get() = if (videoWidth > 0 && videoHeight > 0) {
+            (videoWidth.toFloat() / videoHeight.toFloat()).coerceIn(0.3f, 4f)
+        } else {
+            0f
+        }
+}

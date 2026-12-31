@@ -151,6 +151,14 @@ class PlayerController(
     val videoSize: StateFlow<VideoSize> = _videoSize.asStateFlow()
 
     /**
+     * 本次加载的视频宽高比（宽 / 高）；0f 表示新加载尚未回调 onVideoSizeChanged。
+     * 与 [videoSize] 分离：videoSize 在切页时保留上一值作为布局兜底，不会回退 UNKNOWN 造成整页重排；
+     * 界面只把 >0 的 [loadAspect] 当作「这是新视频的真实比例」来校准布局。
+     */
+    private val _loadAspect = MutableStateFlow(0f)
+    val loadAspect: StateFlow<Float> = _loadAspect.asStateFlow()
+
+    /**
      * 本次加载是否已有可展示的画面。切条时先置 false，界面据此用封面占位盖在播放层之上；
      * 只有 [Player.Listener.onRenderedFirstFrame] 真正把首帧渲染到当前 Surface 后才置 true 撤下占位。
      * 不依赖 READY / PLAYING：预加载命中时可能先 READY 但新 TextureView 还没出画面。
@@ -176,6 +184,12 @@ class PlayerController(
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             _videoSize.value = videoSize
+            _loadAspect.value = if (videoSize.width > 0 && videoSize.height > 0) {
+                (videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
+                    .coerceIn(0.3f, 4f)
+            } else {
+                0f
+            }
         }
 
         // 只有真正把首帧渲染到当前 Surface 之后才撤下占位，并记录「切页 → 首帧」耗时用于真机对比
@@ -564,7 +578,9 @@ class PlayerController(
         if (loadStartedAtMs == 0L) loadStartedAtMs = SystemClock.uptimeMillis()
         _state.value = PlaybackState.Loading
         _progress.value = PlaybackProgress(positionMs = startPositionMs)
-        _videoSize.value = VideoSize.UNKNOWN
+        // 不再把 _videoSize 重置为 UNKNOWN：切页瞬间界面沿用上一条视频的尺寸比例排版，
+        // 直到新视频 onVideoSizeChanged 回调（_loadAspect > 0）才校准，避免整页先塌成 16:9 再跳回
+        _loadAspect.value = 0f
         _firstFrameRendered.value = false
         player.playbackParameters = PlaybackParameters(speed)
     }

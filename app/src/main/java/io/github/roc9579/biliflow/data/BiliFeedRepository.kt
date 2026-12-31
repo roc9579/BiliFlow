@@ -208,13 +208,18 @@ class BiliFeedRepository(
             .map { it.copy(available = it.qn in availableIds) }
             .ifEmpty { availableIds.sortedDescending().map { defaultQuality(it) } }
         val targetQn = pickQuality(requestedQn, availableIds)
-        val videoUrl = videos?.urlForQuality(targetQn)
+        // 取该 qn 下最兼容的一条流（优先 AVC / 低带宽），同时带出它的显示宽高：
+        // 上层在 setMediaSource 之前即可按真实比例排版，切页瞬间不会因尺寸未知回退 16:9
+        val best = videos?.objectForQuality(targetQn)
+        val videoUrl = best?.streamUrl()
         if (!videoUrl.isNullOrEmpty()) {
             return PlayStreams(
                 videoUrl = videoUrl,
                 audioUrl = dash?.optJSONArray("audio")?.lowestBandwidthUrl(),
                 currentQn = targetQn,
-                qualities = options
+                qualities = options,
+                videoWidth = best.optInt("width"),
+                videoHeight = best.optInt("height")
             )
         }
         // 部分低清资源仍返回 durl 单文件（自带音频）
@@ -1090,16 +1095,19 @@ class BiliFeedRepository(
     }
 
     /** 同一 qn 下可能有多条编码 / 码率不同的流：优先 AVC，其次低带宽，保证兼容与稳定。 */
-    private fun JSONArray.urlForQuality(qn: Int): String? {
+    private fun JSONArray.objectForQuality(qn: Int): JSONObject? {
         val candidates = (0 until length())
             .mapNotNull { optJSONObject(it) }
             .filter { it.optInt("id", 0) == qn }
-        val best = candidates.minWithOrNull(
+        return candidates.minWithOrNull(
             compareBy<JSONObject> { if (it.optInt("codecid", 7) == 7) 0 else 1 }
                 .thenBy { it.optLong("bandwidth", Long.MAX_VALUE) }
-        ) ?: return null
-        val url = best.optString("baseUrl").orEmpty().ifEmpty {
-            best.optJSONArray("backupUrl")?.optString(0).orEmpty()
+        )
+    }
+
+    private fun JSONObject.streamUrl(): String? {
+        val url = optString("baseUrl").orEmpty().ifEmpty {
+            optJSONArray("backupUrl")?.optString(0).orEmpty()
         }
         return url.takeIf { it.isNotEmpty() }?.https()
     }

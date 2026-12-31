@@ -176,7 +176,8 @@ fun FeedScreen(
     val playState by vm.state.collectAsState()
     val rawPlaybackState by vm.rawState.collectAsState()
     val progress by controller.progress.collectAsState()
-    val videoSize by controller.videoSize.collectAsState()
+    /** 本次加载的新视频真实宽高比（0 = 尚未回调）；只用于校准布局，不直接驱动排版 */
+    val loadAspect by controller.loadAspect.collectAsState()
     val firstFrameReady by controller.firstFrameRendered.collectAsState()
 
     var source by remember {
@@ -210,6 +211,12 @@ fun FeedScreen(
     }
     val currentPage = (pendingPage ?: playbackPage).coerceIn(0, (feedItems.size - 1).coerceAtLeast(0))
     val currentVideo = feedItems.getOrNull(currentPage)
+    /**
+     * 视觉页（「哪一页由共享视频层负责」）：与 Pager 的 currentPage 同步，跨过半页即切到新页，
+     * 使共享视频层的位置（-currentPageOffsetFraction * h）与该页在 Pager 轨道上的自然位置一致，
+     * 落定前后不会出现「旧页内容 + 新页位移」的错位或跳变。切源定位期间以 pendingPage 优先。
+     */
+    val visualPage = (pendingPage ?: pagerState.currentPage).coerceIn(0, (feedItems.size - 1).coerceAtLeast(0))
     var isLoading by remember { mutableStateOf(false) }
     var loadedPage by remember { mutableStateOf(1) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -311,6 +318,14 @@ fun FeedScreen(
     var overlayFreeze by remember { mutableStateOf(false) }
     /** 用户正在拖动翻页：期间冻结进度记忆，保证记住的进度与抓到的画面帧一致 */
     var isPagerDragging by remember { mutableStateOf(false) }
+    /**
+     * 页面排版使用的视频宽高比（宽 / 高）。切页时先取新视频「已知比例」（解析过的流宽高 / 历史记忆），
+     * 未知则沿用上一页比例；新视频真实尺寸回调（[loadAspect]）到达后再校准。
+     * 这样切页瞬间排版不会因为共享播放器尺寸未知而回退 16:9（画面变横条、文案整页上跳）。
+     */
+    var layoutAspect by remember { mutableFloatStateOf(0f) }
+    /** 每条视频已知的真实宽高比（来自解析结果或 onVideoSizeChanged），供再次滑到 / 切回时一步到位排版 */
+    val knownAspects = remember { mutableStateMapOf<String, Float>() }
     /** 临时刷流来源：搜索结果 / UP 主投稿 / 历史 / 稍后再看 / 收藏夹；null 表示三源正式流。 */
     var customFeed by remember { mutableStateOf<CustomFeedSpec?>(null) }
     /** 顶栏胶囊当前高亮的来源：仅在内容真正切换的那一帧更新，与整页推入同一条弹簧同起同止 */
@@ -623,7 +638,7 @@ fun FeedScreen(
         if (!feedLoadedOnce) {
             loadPage(1, reset = true)
             feedLoadedOnce = true
-            // 空闲时后台预取另外两个来源的首屏写入缓存：首次点其它标签也能立刻起动画，不出现「点了没反应」
+            // 空闲时后台预取另外两个来源的首屏与首条播放地址：首次点其它标签也能立刻起动画、立刻出首帧
             scope.launch {
                 FeedSource.entries.forEach { other ->
                     if (other == source) return@forEach
@@ -636,6 +651,14 @@ fun FeedScreen(
                             cacheFeed(key, list)
                             // 连封面一起预取：切到该来源时新页占位立刻有图，不出现黑底等待
                             prefetchCovers(list.take(3))
+                            // 提前解析首条播放地址（写入 ViewModel urlCache + 预载缓存）：
+                            // 切源时 onPageChanged 直接命中，不再等 1s 网络，首帧只差解码时间
+                            list.firstOrNull()?.takeIf { it.localResId == null && it.bvid.isNotEmpty() }?.let { first ->
+                                vm.playUrl(first, 0L, settings.defaultQuality)?.let { streams ->
+                                    prefetchCache = prefetchCache + (first.id to streams)
+                                    streams.aspectRatio.takeIf { it > 0f }?.let { knownAspects[first.id] = it }
+                                }
+                            }
                         }
                     } catch (_: Exception) {
                         // 预取失败不影响正常切换时再请求
@@ -1031,6 +1054,15 @@ fun FeedScreen(
     LaunchedEffect(currentVideo?.id, partCid, activeRepository) {
         val base = currentVideo ?: return@LaunchedEffect
         val video = if (partCid > 0L) base.copy(cid = partCid) else base
+        // 切页瞬间先把已知比例（解析结果 / 历史记忆）应用到排版，页面一步到位，不等播放器回调
+        val earlyAspect = knownAspects[base.id]
+            ?: prefetchCache[video.id]?.aspectRatio
+            ?: playbackMemory[base.id]?.streams?.aspectRatio
+            ?: 0f
+        if (earlyAspect > 0f) {
+            layoutAspect = earlyAspect
+            knownAspects[base.id] = earlyAspect
+        }
         val playbackKey = "${base.id}_$partCid"
         // 返回上层（如个人内容卡片 → 抽屉）时若主播放器仍在承载同一条视频，
         // 绝不重复 setMediaItem / invalidateFirstFrame，否则会造成不必要的重载黑屏
@@ -1103,6 +1135,11 @@ fun FeedScreen(
         if (loaded != null) {
             qualityOptions = loaded.streams.qualities
             currentQn = loaded.streams.currentQn
+            // 解析结果自带显示宽高：立刻校准排版比例并记住，回滑 / 切回时不再等播放器
+            loaded.streams.aspectRatio.takeIf { it > 0f }?.let { aspect ->
+                knownAspects[base.id] = aspect
+                layoutAspect = aspect
+            }
             if (partCid == 0L) {
                 playbackMemory[base.id] = PlaybackMemory(
                     streams = loaded.streams,
@@ -1356,6 +1393,15 @@ fun FeedScreen(
         )
     }
 
+    // 新视频真实尺寸回调（onVideoSizeChanged）后校准排版比例并记住；
+    // loadAspect 为 0 表示「本次加载还没有尺寸」，此时保持切页沿用的比例不跳变
+    LaunchedEffect(loadAspect) {
+        if (loadAspect > 0f) {
+            layoutAspect = loadAspect
+            playbackVideoId?.let { knownAspects[it] = loadAspect }
+        }
+    }
+
     // 来源切换后的虚化占位在当前页首帧真正渲染完成后撤下；竖向滑动的下一页始终用清晰封面 / 冻结帧
     LaunchedEffect(firstFrameReady, playbackVideoId, currentVideo?.id) {
         // 同时读取 StateFlow 源值：避免 collected 值与 playbackVideoId 更新不同步时误判「首帧已出」提前撤占位
@@ -1585,13 +1631,10 @@ fun FeedScreen(
         // 合并面板共用同一条视频上挤与控件淡出进度（切换简介 / 评论页签时保持不变）
         val sheetFraction by sheetFractionState
 
-        // 当前视频按真实宽高比在屏幕内的 fit 尺寸：横屏占满宽度居中，竖屏尽量大且不拉伸
-        val videoAspect = if (videoSize.width > 0 && videoSize.height > 0) {
-            (videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height)
-                .coerceIn(0.3f, 4f)
-        } else {
-            16f / 9f
-        }
+        // 当前视频按真实宽高比在屏幕内的 fit 尺寸：横屏占满宽度居中，竖屏尽量大且不拉伸。
+        // 比例来自 layoutAspect（切页时先取已知比例 / 沿用上一页，真实尺寸回调后校准），
+        // 不再直接读共享播放器的 videoSize：它会在切页瞬间归零，导致整页回退 16:9 重排。
+        val videoAspect = layoutAspect.takeIf { it > 0f } ?: (16f / 9f)
         val fitWidth = minOf(w, h * videoAspect)
         val fitHeight = fitWidth / videoAspect
         // 评论区展开排版：面板顶边与视频底边贴合；较高视频由评论面板覆盖视频下方一部分
@@ -1666,32 +1709,40 @@ fun FeedScreen(
                     translationX = size.width * (0.06f * drawerFraction - 0.30f * pushWeight)
                 }
         ) {
-        // 切换来源时的旧页冻结底图：直接绘制切换瞬间抓到的真实视频帧（与旧页最后一帧一致），
-        // 新页滑入时旧帧只做轻微反向视差并逐渐压暗，不黑屏、不重新下载封面、不闪清晰海报
+        // 切换来源时的旧页冻结底图：直接绘制切换瞬间抓到的真实视频帧（与旧页最后一帧一致）。
+        // 采用与上下滑一致的「整页轨道」语义：新页（含共享视频层）从目标侧 1:1 推入，
+        // 旧帧以同样速度向反侧 1:1 滑出，两页紧贴、不缩放、不压暗、不反向视差。
         if (showOutgoingBackdrop && (outgoingFrame != null || outgoingVideo != null)) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black)
                     .graphicsLayer {
-                        // 卡片切换：旧卡片以较慢速度反向退场并轻微缩小，新卡片整页滑入覆盖，层次更像两张独立卡片
                         val progress = (1f - feedEnter.value).coerceIn(0f, 1f)
-                        translationX = -feedDir * progress * size.width * 0.30f
-                        val scale = 1f - 0.05f * progress
-                        scaleX = scale
-                        scaleY = scale
+                        translationX = -feedDir * progress * size.width
                     }
             ) {
                 val frame = outgoingFrame
                 if (frame != null) {
-                    Image(
-                        bitmap = frame,
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    // 与共享视频层同一构图：按旧视频比例放进居中 fit 框，避免裁切 / 位置跳变
+                    val oldAspect = (outgoingVideo?.id?.let { knownAspects[it] } ?: layoutAspect)
+                        .takeIf { it > 0f } ?: (16f / 9f)
+                    val oldFitWidth = minOf(w, h * oldAspect)
+                    val oldFitHeight = oldFitWidth / oldAspect
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(width = oldFitWidth, height = oldFitHeight)
+                    ) {
+                        Image(
+                            bitmap = frame,
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 } else {
-                    // 兜底（抓帧失败，如 PiP 或极早期）：用降采样封面，不展示清晰大图
+                    // 兜底（抓帧失败，如 PiP 或极早期）：用降采样封面
                     VideoPlaceholder(
                         video = outgoingVideo,
                         modifier = Modifier.fillMaxSize(),
@@ -1699,26 +1750,15 @@ fun FeedScreen(
                         tuning = controller.tuning
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .drawBehind {
-                            val progress = (1f - feedEnter.value).coerceIn(0f, 1f)
-                            drawRect(Color.Black.copy(alpha = 0.06f + 0.24f * progress))
-                        }
-                )
             }
         }
 
         // 步骤2 + 步骤6：全屏唯一 PlayerView 常驻在 Pager 之外，任何翻页 / 切 Tab
         // 都只复用这一个 TextureView，只 setMediaSource 不重建视图，杜绝 Surface 重建黑屏。
-        // 竖向拖动时跟随 settled 页位移并淡出，由相邻页的封面 / 冻结帧接管，落定后恢复。
+        // 竖向拖动时整层视频（含正在播放的实时画面）1:1 跟手位移：位置与 Pager 当前页的轨道位置
+        // 完全一致（-currentPageOffsetFraction * h），不淡出、不缩放——滑到哪里画面就到哪里，
+        // 落定前后连续接管，由相邻页的冻结帧 / 封面在另一半屏同步进位。
         if (!pipMode) {
-            // 相对 settledPage 的有符号拖动进度：currentPage 在过半页时已切到下一页，
-            // 直接读 currentPageOffsetFraction 会在中点反号导致共享视频层方向翻转；
-            // 加上 (currentPage - settledPage) 后全区间连续（前拖 0→1、后拖 0→-1）
-            val dragOffset = pagerState.currentPageOffsetFraction +
-                (pagerState.currentPage - pagerState.settledPage)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1730,8 +1770,7 @@ fun FeedScreen(
                     )
                     .graphicsLayer {
                         translationX = feedDir * feedEnter.value * size.width
-                        translationY = -dragOffset * size.height
-                        alpha = (1f - kotlin.math.abs(dragOffset) * 1.8f).coerceIn(0f, 1f)
+                        translationY = -pagerState.currentPageOffsetFraction * size.height
                     }
             ) {
                 Box(
@@ -1820,14 +1859,14 @@ fun FeedScreen(
             // 只有顶栏与系统级覆盖层留在屏幕层不动（抖音式切页观感）。
             val currentVideo = feedItems.getOrNull(page)
             val isCurrentPage = page == currentPage
-            // 视觉稳定页：跨过半页起播（currentPage 已切到下一页）时，旧页仍保持透明 / 封面逻辑不变，
-            // 避免拖动到一半时页面底图与占位突然跳变
-            val isSettledVisualPage = page == pagerState.settledPage
+            // 视觉页：与共享视频层负责的页一致（跨过半页即切到新页），当前页透明透出共享视频层，
+            // 其余页用冻结帧 / 封面占位；落定前后同一页的身份不变，画面不跳
+            val isVisualPage = page == visualPage
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    // 当前稳定页透明以透出下方唯一的共享 PlayerView；相邻页用黑底 + 封面接管拖动过程
-                    .background(if (isSettledVisualPage && !pipMode) Color.Transparent else Color.Black)
+                    // 当前视觉页透明以透出下方唯一的共享 PlayerView；相邻页用黑底 + 封面接管拖动过程
+                    .background(if (isVisualPage && !pipMode) Color.Transparent else Color.Black)
                     .background(
                         Brush.verticalGradient(
                             0f to Color.Black.copy(alpha = 0.42f),
@@ -1837,7 +1876,7 @@ fun FeedScreen(
                         )
                     )
             ) {
-                if (isSettledVisualPage && !pipMode) {
+                if (isVisualPage && !pipMode) {
                     // 弹幕区固定在「视频画面顶边之上」的黑边里，4 行完整高度始终不被压扁；
                     // 评论区 / 详情面板展开时随共享视频画面一起上挤并淡出
                     val laneHeight = (w * 0.062f).coerceIn(22.dp, 28.dp)
@@ -1877,25 +1916,36 @@ fun FeedScreen(
                         }
                     }
                 } else if (!pipMode) {
-                    // 相邻页（手指拖动过程中滑入的那一页）：直接展示上次离开的冻结帧或已预取的封面，
-                    // 跟手即见该条视频画面，不再是一整页黑底
-                    val frame = currentVideo?.let { lastFrames[it.id] }
-                    if (frame != null) {
-                        Box(Modifier.fillMaxSize().background(Color.Black)) {
-                            Image(
-                                bitmap = frame,
-                                contentDescription = null,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
-                            )
+                    // 相邻页（手指拖动过程中滑入 / 滑出的那一页）：与共享视频层保持同一构图，
+                    // 按该页视频宽高比放进居中 fit 框（冻结帧优先、已预取的清晰封面兜底），
+                    // 跨过半页共享层接管该页时画面位置与裁切完全一致，不会跳变
+                    val pageAspect = (currentVideo?.id?.let { knownAspects[it] } ?: layoutAspect)
+                        .takeIf { it > 0f } ?: (16f / 9f)
+                    val pageFitWidth = minOf(w, h * pageAspect)
+                    val pageFitHeight = pageFitWidth / pageAspect
+                    Box(Modifier.fillMaxSize().background(Color.Black)) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(width = pageFitWidth, height = pageFitHeight)
+                        ) {
+                            val frame = currentVideo?.let { lastFrames[it.id] }
+                            if (frame != null) {
+                                Image(
+                                    bitmap = frame,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                VideoPlaceholder(
+                                    video = currentVideo,
+                                    modifier = Modifier.fillMaxSize(),
+                                    soft = false,
+                                    tuning = controller.tuning
+                                )
+                            }
                         }
-                    } else {
-                        VideoPlaceholder(
-                            video = currentVideo,
-                            modifier = Modifier.fillMaxSize(),
-                            soft = false,
-                            tuning = controller.tuning
-                        )
                     }
                 }
 
@@ -1906,7 +1956,7 @@ fun FeedScreen(
                 //     只有本次响应实际下发视频流的档位可点，切档后从当前进度续播。
                 //     面板贴着画质入口「正上方」弹出，压住文案不做避让；玻璃改为不透明实底，
                 //     并提到最上层（左下文案声明在其后，默认会盖住面板），避免文字互相重叠。
-                if (isSettledVisualPage && showQualityPicker && qualityAnchor != Rect.Zero && rootRect != Rect.Zero) {
+                if (isVisualPage && showQualityPicker && qualityAnchor != Rect.Zero && rootRect != Rect.Zero) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -2430,9 +2480,9 @@ fun FeedScreen(
 
                 // 10. 底部 B 站风格进度条（时间 / 缓冲 / 点击与拖动跳转）
                 VideoProgressBar(
-                    progress = if (isSettledVisualPage) progress else PlaybackProgress(),
+                    progress = if (isVisualPage) progress else PlaybackProgress(),
                     onSeek = { controller.seekTo(it) },
-                    boosted = isSettledVisualPage && playbackSpeed != 1f,
+                    boosted = isVisualPage && playbackSpeed != 1f,
                     // 与顶栏、右侧栏、文案共用同一横向基准：左顶点与文案左缘、
                     // 时间右缘与右侧按钮圆右缘分别对齐
                     horizontalPadding = sidePadding,
