@@ -50,8 +50,8 @@ class PlaybackTuningTest {
         assertTrue(tuning.preloadSlots <= 1)
         assertEquals(2, tuning.maxActivePlayers)
         assertTrue(tuning.releasePreloadOnScroll)
-        // 抓帧必须后台下采样到 ≤1/4 分辨率
-        assertTrue(tuning.captureFrames)
+        // 低端机跳过抓帧（读回耗时实测可达数十毫秒），保留 ≤1/4 下采样策略给需要时启用
+        assertFalse(tuning.captureFrames)
         assertTrue(tuning.freezeFrameDivisor >= 4)
         // 低端关闭全屏模糊，封面按显示高度降采样（≤ 屏幕高度 1/4）
         assertFalse(tuning.softBlurEnabled)

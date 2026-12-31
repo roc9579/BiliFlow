@@ -33,7 +33,7 @@ data class PlaybackTuning(
     val releasePreloadOnScroll: Boolean,
     /** 是否允许抓取 TextureView 帧作为占位底图（始终在后台线程、按 [freezeFrameDivisor] 下采样）。 */
     val captureFrames: Boolean,
-    /** 抓帧下采样分母：4 表示 1/4 分辨率（低 / 中端），2 表示 1/2（高端）。 */
+    /** 抓帧下采样分母：4 表示 1/4 分辨率（中端），2 表示 1/2（高端）；低端 captureFrames=false 不抓帧。 */
     val freezeFrameDivisor: Int,
     /** 内存中最多保留多少条视频的冻结帧。 */
     val maxFreezeFrames: Int,
@@ -119,7 +119,9 @@ object DeviceTuning {
                 preloadMinBufferedAheadMs = 4_000L,
                 preloadIdleDelayMs = 450L,
                 releasePreloadOnScroll = true,
-                captureFrames = true,
+                // 低端机完全跳过 TextureView 读回（实测 1/4 下采样抓帧仍需数十至上百毫秒 GPU→CPU 读回），
+                // 占位统一用降采样封面，滑动 / 转场主线程与 GPU 都不再被读回打断
+                captureFrames = false,
                 freezeFrameDivisor = 4,
                 maxFreezeFrames = 4,
                 coverTargetHeightPx = (screenH / 5).coerceAtLeast(240),

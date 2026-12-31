@@ -19,7 +19,7 @@ Android 第三方哔哩哔哩客户端，像刷抖音一样刷 B 站。
 
 ### 下载在线构建产物（推荐）
 
-从 [GitHub Releases](https://github.com/roc9579/BiliFlow/releases) 下载最新 `BiliFlow-v0.20.0.apk` 安装到 Android 8.0+ 设备即可（CI 使用仓库 Secrets 正式密钥签名，可覆盖安装后续版本）。
+从 [GitHub Releases](https://github.com/roc9579/BiliFlow/releases) 下载最新 `BiliFlow-v0.20.1.apk` 安装到 Android 8.0+ 设备即可（CI 使用仓库 Secrets 正式密钥签名，可覆盖安装后续版本）。
 
 ### 本地构建
 
@@ -55,7 +55,7 @@ Windows 下使用 `.\gradlew.bat assembleDebug testDebugUnitTest --offline`；�
 
 ## 版本
 
-最新版本 **v0.20.0**：低端机播放流畅度降载（设备分级预载上限、滑动暂停并释放预载 Player、后台线程下采样抓帧、封面占位按显示尺寸请求、`BiliFlowPlayback` 观测日志），交互 / 手势 / 评论区 / 抽屉 / letterbox 保持不变。完整版本线见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+最新版本 **v0.20.1**：低端机播放流畅度降载（设备分级预载上限、滑动暂停并释放预载 Player、低端跳过抓帧改用降采样封面占位、封面占位按显示尺寸请求、`BiliFlowPlayback` 观测日志），并修正预载门控重复预载当前播放视频的问题；交互 / 手势 / 评论区 / 抽屉 / letterbox 保持不变。完整版本线见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
 ## 文档
 

@@ -114,6 +114,8 @@ class PlayerController(
     /** 切页 → 首帧的计时起点与当前加载标签（只用于日志观测，不影响播放逻辑）。 */
     private var loadStartedAtMs = 0L
     private var loadLabel = ""
+    /** 主 Player 当前承载的稳定缓存 key：预载门控会跳过它，避免把正在播的视频再预载一遍。 */
+    private var currentMainKey = ""
 
     val player: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
         // 自动连播由 FeedScreen 在 Ended 时切到下一页；关闭时停在结束帧，不做单曲循环
@@ -207,6 +209,7 @@ class PlayerController(
     /** M1 内置示例资源（android.resource://）走原有路径。 */
     fun load(mediaItem: MediaItem, speed: Float = 1f) {
         cancelPreload()
+        currentMainKey = ""
         loadLabel = "local"
         beginLoad(speed)
         player.setMediaItem(mediaItem)
@@ -232,6 +235,10 @@ class PlayerController(
         // 主播放器即将接管该视频：只停掉同一缓存 key 的预载，避免并发读写；
         // 其余预载槽位继续写缓存，不浪费已经拉取的流量（低端机顺手释放已停槽位）
         if (cacheKey.isNotEmpty()) stopPreload(cacheKey)
+        currentMainKey = cacheKey
+        // 旧页面遗留的挂起请求里可能还包含当前视频：主 Player 已接管，直接从待预载列表剔除，
+        // 避免停稳后被空闲门控重新预载一遍正在播放的视频
+        pendingPreloads = pendingPreloads.filterNot { it.cacheKey == cacheKey }
         loadLabel = cacheKey.ifEmpty { "no-cache" }
         beginLoad(speed, startPositionMs)
         val source = if (cacheKey.isNotEmpty()) {
@@ -388,7 +395,8 @@ class PlayerController(
     private fun maybeStartPendingPreload() {
         if (feedScrolling) return
         trimPreloadSlots()
-        val requests = pendingPreloads
+        // 过滤掉主 Player 当前正在播放的 key：预载只服务后面的视频
+        val requests = pendingPreloads.filterNot { it.cacheKey == currentMainKey }
         if (requests.isEmpty() || tuning.preloadSlots <= 0) {
             if (preloadKeys.any { it != null } || preloadPlayers.any { it != null }) {
                 pausePreload(release = true, event = "idleEmpty")
