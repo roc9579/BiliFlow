@@ -981,9 +981,6 @@ fun VideoSheet(
                         }
                     }
 
-                    // 页签栏下方细分隔线（沿用 7% 白分隔线）
-                    Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(CommentDivider))
-
                     // 页签内容：简介（B 站详情编排）或评论列表
                     if (tab == VideoSheetTab.Intro) {
                         VideoIntroContent(
