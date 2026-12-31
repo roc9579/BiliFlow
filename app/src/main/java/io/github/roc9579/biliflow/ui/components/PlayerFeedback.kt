@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -33,6 +34,8 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Size
 import io.github.roc9579.biliflow.data.model.VideoItem
+import io.github.roc9579.biliflow.player.DeviceTuning
+import io.github.roc9579.biliflow.player.PlaybackTuning
 
 /** 三点脉冲加载动画：替代原本静态的「缓冲中」文字提示。 */
 @Composable
@@ -86,10 +89,12 @@ fun VideoPlaceholder(
     video: VideoItem?,
     modifier: Modifier = Modifier,
     /**
-     * 柔和氛围占位：封面大幅虚化并压暗，只作为加载期间的环境底色，
+     * 柔和氛围占位：封面降采样并压暗，只作为加载期间的环境底色，
      * 不展示清晰的大图，避免切页 / 缓冲时画面像卡在静态海报上。
      */
-    soft: Boolean = false
+    soft: Boolean = false,
+    /** 设备分级策略：决定封面请求尺寸与是否启用全屏模糊；默认按本机内存自动分级。 */
+    tuning: PlaybackTuning? = null
 ) {
     Box(
         modifier = modifier.background(
@@ -101,13 +106,17 @@ fun VideoPlaceholder(
     ) {
         val cover = video?.coverUrl.orEmpty()
         if (cover.isNotBlank()) {
-            // 与预取使用完全一致的请求（Size.ORIGINAL），内存缓存 key 才能命中：
-            // 预取过的封面在切页 / 切来源时同步就绪，不出现黑底等待
             val context = LocalContext.current
-            val request = androidx.compose.runtime.remember(cover) {
+            val activeTuning = remember(context, tuning) { tuning ?: DeviceTuning.detect(context) }
+            // 占位底图降载：按实际显示高度（设备分级下采样）请求，不再用 Size.ORIGINAL 全尺寸进内存 /
+            // 上传 GPU；与 FeedScreen.prefetchCovers 使用同一尺寸，Coil 内存缓存 key 才能命中。
+            val coverSize = remember(activeTuning) {
+                Size(activeTuning.coverRequestWidthPx, activeTuning.coverTargetHeightPx)
+            }
+            val request = remember(cover, coverSize) {
                 ImageRequest.Builder(context)
                     .data(cover)
-                    .size(Size.ORIGINAL)
+                    .size(coverSize)
                     .build()
             }
             AsyncImage(
@@ -116,12 +125,23 @@ fun VideoPlaceholder(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(if (soft) Modifier.blur(18.dp) else Modifier)
+                    // 低 / 中端关闭全屏 RenderEffect 模糊（GPU 开销大），改用低分辨率封面自然虚化
+                    .then(
+                        if (soft && activeTuning.softBlurEnabled) Modifier.blur(18.dp) else Modifier
+                    )
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = if (soft) 0.32f else 0.16f))
+                    .background(
+                        Color.Black.copy(
+                            alpha = when {
+                                !soft -> 0.16f
+                                activeTuning.softBlurEnabled -> 0.32f
+                                else -> 0.46f
+                            }
+                        )
+                    )
             )
         } else {
             Box(

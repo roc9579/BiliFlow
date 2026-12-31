@@ -1,6 +1,8 @@
 package io.github.roc9579.biliflow.player
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -18,6 +20,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import io.github.roc9579.biliflow.data.SettingsStore
 import io.github.roc9579.biliflow.data.model.PlayStreams
 import io.github.roc9579.biliflow.data.remote.BiliEndpoints
 import kotlinx.coroutines.CoroutineScope
@@ -53,18 +56,32 @@ data class PlaybackProgress(
  * M2 增加 DASH 音视频合并与 CDN 请求头（Referer / UA / Cookie），
  * 让真实 playurl 产出的分离流能在同一个播放器里正常播放。
  *
- * M15 增加共享磁盘媒体缓存（SimpleCache）与独立的不出声预加载播放器：
- * 预加载把下一条视频开头若干秒写进缓存，主播放器滑到该条时直接命中缓存秒开；
- * 回看 / 切回来源时同样复用缓存，不再从网络重新缓冲。
+ * M15 增加共享磁盘媒体缓存（SimpleCache）与独立的不出声预加载播放器。
+ *
+ * v0.20.0 低端机降载（只动预载与可观测性，不动唯一主 Player 与 playUrl 归属）：
+ * - 预载 Player 不再在构造时一次性创建 3 个，而是按 [PlaybackTuning.preloadSlots] 懒创建，
+ *   低端机最多 1 路；超过上限 / 关闭预载 / 取消预载时立即 release 多余实例。
+ * - 滑动 / fling 期间暂停预载（低端直接释放预载 Player，使滑动中活跃 ExoPlayer 恒为 1），
+ *   停稳后等主 Player 进入 READY 且前方缓冲达标（[PlaybackTuning.preloadMinBufferedAheadMs]）
+ *   才重新启动预载，避免起播阶段与预载抢带宽 / 解码器。
+ * - 恢复操作：预载路失败、被系统回收或主 Player 接管同一缓存 key 时只 stop / release 预载槽位，
+ *   绝不动唯一主 Player；后续空闲时按需重建预载路即可。
  */
 class PlayerController(
     context: Context,
+    settings: SettingsStore? = null,
     private val cookieProvider: () -> String = { "" }
 ) {
     private val appContext = context.applicationContext
 
     /**
-     * 主播放器与预加载播放器共用的磁盘媒体缓存（LRU 160MB）。
+     * 设备分级策略（构造时按内存等级计算一次；用 SettingsStore.preloadTierOverride 强制档位后需重启应用生效）。
+     * 仅影响预载路数、抓帧分辨率、封面占位尺寸与模糊开关，不改变播放 / 手势 / 布局语义。
+     */
+    val tuning: PlaybackTuning = DeviceTuning.detect(appContext, settings?.preloadTierOverride ?: 0)
+
+    /**
+     * 主播放器与预加载播放器共用的磁盘媒体缓存（LRU 256MB）。
      * 按稳定 cacheKey 存（由调用方传入「bvid_cid_qn」），不随官方带时效签名的 URL 变化。
      */
     private val mediaCache: SimpleCache by lazy {
@@ -79,23 +96,24 @@ class PlayerController(
     private val urlCacheKeys = ConcurrentHashMap<String, String>()
 
     /**
-     * 预加载专用播放器池（2 路）：不出声、不渲染，只提前把后面两条视频的开头
-     * 缓冲写入共享缓存，滑到任意一条时主播放器都能直接命中缓存秒开。
-     * LoadControl 收紧到 12s / 16s，避免提前拉取过多流量。
+     * 预加载专用播放器池：固定长度 2 的数组，按设备分级只懒创建前 [PlaybackTuning.preloadSlots] 个槽位。
+     * 低端机滑动时直接释放为 null，空闲后再懒创建；主播放器始终只有下面那一个。
      */
-    private val preloadPlayers: List<ExoPlayer> = List(PRELOAD_SLOTS) {
-        ExoPlayer.Builder(appContext)
-            .setLoadControl(
-                DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(12_000, 16_000, 1_000, 2_000)
-                    .build()
-            )
-            .build().apply {
-                volume = 0f
-                repeatMode = Player.REPEAT_MODE_OFF
-            }
-    }
-    private val preloadKeys = arrayOfNulls<String>(PRELOAD_SLOTS)
+    private val preloadPlayers = arrayOfNulls<ExoPlayer>(MAX_PRELOAD_SLOTS)
+    private val preloadKeys = arrayOfNulls<String>(MAX_PRELOAD_SLOTS)
+
+    /** 最近一次页面给出的预载请求：滑动 / 缓冲未达标时先挂起，满足门控后再真正启动。 */
+    private var pendingPreloads: List<PreloadRequest> = emptyList()
+    private var feedScrolling = false
+    private var preloadStartJob: Job? = null
+    /** 启动失败的预载 key：本轮请求内不反复重试，等页面切换产生新请求或下次进入空闲再试。 */
+    private val failedPreloadKeys = mutableSetOf<String>()
+    /** 门控等待日志去重：ticker 每 200ms 检查一次，只在原因变化时打印，避免刷屏。 */
+    private var lastGateLog = ""
+
+    /** 切页 → 首帧的计时起点与当前加载标签（只用于日志观测，不影响播放逻辑）。 */
+    private var loadStartedAtMs = 0L
+    private var loadLabel = ""
 
     val player: ExoPlayer = ExoPlayer.Builder(appContext).build().apply {
         // 自动连播由 FeedScreen 在 Ended 时切到下一页；关闭时停在结束帧，不做单曲循环
@@ -117,8 +135,8 @@ class PlayerController(
 
     /**
      * 本次加载是否已有可展示的画面。切条时先置 false，界面据此用封面占位盖在播放层之上；
-     * 播放器进入 READY / PLAYING 等可播放状态后置 true 撤下占位。
-     * 不依赖 onRenderedFirstFrame：PlayerView 换页重建 Surface 时它会为旧画面误触发。
+     * 只有 [Player.Listener.onRenderedFirstFrame] 真正把首帧渲染到当前 Surface 后才置 true 撤下占位。
+     * 不依赖 READY / PLAYING：预加载命中时可能先 READY 但新 TextureView 还没出画面。
      */
     private val _firstFrameRendered = MutableStateFlow(false)
     val firstFrameRendered: StateFlow<Boolean> = _firstFrameRendered.asStateFlow()
@@ -130,6 +148,8 @@ class PlayerController(
         override fun onPlaybackStateChanged(playbackState: Int) {
             syncState()
             syncProgress()
+            // 主播放器缓冲就绪后立刻尝试启动挂起的预载（仍需满足前方缓冲阈值）
+            if (playbackState == Player.STATE_READY) maybeStartPendingPreload()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -141,26 +161,53 @@ class PlayerController(
             _videoSize.value = videoSize
         }
 
-        // 只有真正把首帧渲染到当前 Surface 之后才撤下占位：
-        // 预加载命中时播放器可能先进入 READY，但新建的 TextureView 还没出画面，
-        // 若此时就撤占位会露出一两帧黑屏；以渲染回调为准才能全程有画面。
+        // 只有真正把首帧渲染到当前 Surface 之后才撤下占位，并记录「切页 → 首帧」耗时用于真机对比
         override fun onRenderedFirstFrame() {
+            val first = !_firstFrameRendered.value
             _firstFrameRendered.value = true
+            if (first) {
+                val costMs = if (loadStartedAtMs > 0L) {
+                    SystemClock.uptimeMillis() - loadStartedAtMs
+                } else {
+                    -1L
+                }
+                Log.d(
+                    TAG,
+                    "firstFrame key=$loadLabel costMs=$costMs tier=${tuning.tier.label} " +
+                        "players=${activePlayerCount()} preloadRunning=${preloadRunningCount()}"
+                )
+                loadStartedAtMs = 0L
+            }
         }
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
             _state.value = PlaybackState.Error(error.message ?: "播放失败")
+            Log.w(TAG, "playerError key=$loadLabel code=${error.errorCodeName}: ${error.message}")
         }
     }
 
     init {
         player.addListener(listener)
         startTicker()
+        Log.d(
+            TAG,
+            "players active=${activePlayerCount()} main=1 preload=0 limit=${tuning.maxActivePlayers} " +
+                "tier=${tuning.tier.label} memClass=${tuning.memoryClassMb}MB lowRam=${tuning.lowRamDevice} " +
+                "preloadSlots=${tuning.preloadSlots} coverH=${tuning.coverTargetHeightPx}px " +
+                "freezeDiv=${tuning.freezeFrameDivisor}"
+        )
     }
+
+    /** 当前存活的 ExoPlayer 总数（主 1 + 未释放的预载实例）；应始终 ≤ [PlaybackTuning.maxActivePlayers]。 */
+    fun activePlayerCount(): Int = 1 + preloadPlayers.count { it != null }
+
+    /** 当前正在加载 / 缓冲的预载路数（已 stop 的槽位不计）。 */
+    fun preloadRunningCount(): Int = preloadKeys.count { it != null }
 
     /** M1 内置示例资源（android.resource://）走原有路径。 */
     fun load(mediaItem: MediaItem, speed: Float = 1f) {
         cancelPreload()
+        loadLabel = "local"
         beginLoad(speed)
         player.setMediaItem(mediaItem)
         player.prepare()
@@ -182,9 +229,10 @@ class PlayerController(
         author: String = "",
         cacheKey: String = ""
     ) {
-        // 主播放器即将接管该视频：只停掉同一缓存 key 的预加载，避免并发读写；
-        // 其余预加载（后面第二条）继续写缓存，不浪费已经拉取的流量
+        // 主播放器即将接管该视频：只停掉同一缓存 key 的预载，避免并发读写；
+        // 其余预载槽位继续写缓存，不浪费已经拉取的流量（低端机顺手释放已停槽位）
         if (cacheKey.isNotEmpty()) stopPreload(cacheKey)
+        loadLabel = cacheKey.ifEmpty { "no-cache" }
         beginLoad(speed, startPositionMs)
         val source = if (cacheKey.isNotEmpty()) {
             buildMediaSource(streams, title, author, cacheKey)
@@ -205,34 +253,20 @@ class PlayerController(
     }
 
     /**
-     * 预加载后面若干条视频：用无声播放器池把每条开头约 12s 写进共享磁盘缓存。
-     * 不在本次请求里的旧预加载会被停掉，避免占带宽。
+     * 登记后面若干条视频的预载请求（只记录意图，真正启动由 [maybeStartPendingPreload] 门控）。
+     * 门控：未在滑动 / fling、主 Player 正在播放且前方缓冲达标、预载路数不超过设备分级上限。
+     * 低端机最多启动 1 路；多余槽位与失败槽位会立即 release，主 Player 不受影响。
      */
     fun preloadVideos(requests: List<PreloadRequest>) {
-        val wanted = requests.map { it.cacheKey }.toSet()
-        preloadPlayers.indices.forEach { index ->
-            val key = preloadKeys[index]
-            if (key != null && key !in wanted) {
-                runCatching { preloadPlayers[index].stop() }
-                preloadKeys[index] = null
-            }
+        pendingPreloads = requests.filter { it.cacheKey.isNotEmpty() }
+        // 请求集合变化后允许之前失败的 key 重新尝试（例如重新滑回该页）
+        failedPreloadKeys.retainAll(pendingPreloads.map { it.cacheKey }.toSet())
+        trimPreloadSlots()
+        if (pendingPreloads.isEmpty()) {
+            pausePreload(release = true, event = "noRequests")
+            return
         }
-        requests.forEach { request ->
-            if (request.cacheKey.isEmpty()) return@forEach
-            if (preloadKeys.any { it == request.cacheKey }) return@forEach
-            val slot = preloadPlayers.indices.firstOrNull { preloadKeys[it] == null }
-                ?: preloadPlayers.indices.firstOrNull { preloadKeys[it] !in wanted }
-                ?: return@forEach
-            preloadKeys[slot] = request.cacheKey
-            runCatching {
-                preloadPlayers[slot].stop()
-                preloadPlayers[slot].setMediaSource(
-                    buildMediaSource(request.streams, request.title, request.author, request.cacheKey)
-                )
-                preloadPlayers[slot].prepare()
-                preloadPlayers[slot].playWhenReady = false
-            }
-        }
+        maybeStartPendingPreload()
     }
 
     /** 预加载单条视频（保留旧入口）。 */
@@ -240,21 +274,195 @@ class PlayerController(
         preloadVideos(listOf(PreloadRequest(streams, cacheKey, title, author)))
     }
 
-    /** 主播放器接管某个缓存 key 时只停掉对应的预加载槽位，已写入缓存的字节保留。 */
-    fun stopPreload(cacheKey: String) {
-        preloadPlayers.indices.forEach { index ->
-            if (preloadKeys[index] == cacheKey) {
-                preloadKeys[index] = null
-                runCatching { preloadPlayers[index].stop() }
+    /**
+     * 刷流拖动 / fling 状态变化（由 FeedScreen 的 scroll 状态驱动）：
+     * - 开始滑动：立刻暂停预载；低端机同时释放预载 Player，使滑动中活跃 ExoPlayer 恒为 1；
+     * - 停稳：延迟 [PlaybackTuning.preloadIdleDelayMs] 再检查缓冲门控，避开落定动画与首帧渲染。
+     */
+    fun onFeedScrolling(scrolling: Boolean) {
+        if (feedScrolling == scrolling) return
+        feedScrolling = scrolling
+        preloadStartJob?.cancel()
+        if (scrolling) {
+            lastGateLog = ""
+            pausePreload(release = tuning.releasePreloadOnScroll, event = "scroll")
+        } else {
+            preloadStartJob = scope.launch {
+                delay(tuning.preloadIdleDelayMs)
+                maybeStartPendingPreload()
             }
         }
     }
 
-    /** 取消全部预加载（切走 / 关闭预加载 / 非 Wi-Fi 时调用）；已写入缓存的字节保留。 */
+    /** 主播放器接管某个缓存 key 时只停掉对应的预载槽位，已写入缓存的字节保留。 */
+    fun stopPreload(cacheKey: String) {
+        for (i in 0 until MAX_PRELOAD_SLOTS) {
+            if (preloadKeys[i] == cacheKey) {
+                preloadKeys[i] = null
+                val p = preloadPlayers[i] ?: continue
+                runCatching { p.stop() }
+                // 低端机不再保留已停用的预载实例：释放解码器与线程，空闲后再按需重建
+                if (tuning.releasePreloadOnScroll) releaseSlot(i, "mainTookOver")
+                Log.d(
+                    TAG,
+                    "preload STOP slot=$i key=$cacheKey players=${activePlayerCount()} " +
+                        "preloadRunning=${preloadRunningCount()}"
+                )
+            }
+        }
+    }
+
+    /** 取消全部预载（关闭预载 / 非 Wi-Fi / 没有后续条目时调用）：停止并释放全部预载 Player，主 Player 不动。 */
     fun cancelPreload() {
-        preloadPlayers.indices.forEach { index ->
-            preloadKeys[index] = null
-            runCatching { preloadPlayers[index].stop() }
+        pendingPreloads = emptyList()
+        preloadStartJob?.cancel()
+        failedPreloadKeys.clear()
+        lastGateLog = ""
+        pausePreload(release = true, event = "cancel")
+    }
+
+    /** 停止全部预载；release=true 时连预载 Player 实例一起释放（主 Player 始终保留）。 */
+    private fun pausePreload(release: Boolean, event: String) {
+        var changed = false
+        for (i in 0 until MAX_PRELOAD_SLOTS) {
+            if (preloadKeys[i] != null) changed = true
+            preloadKeys[i] = null
+            val p = preloadPlayers[i] ?: continue
+            runCatching { p.stop() }
+            if (release) {
+                runCatching { p.release() }
+                preloadPlayers[i] = null
+                changed = true
+            }
+        }
+        if (changed) {
+            Log.d(
+                TAG,
+                "preload PAUSE event=$event release=$release players=${activePlayerCount()} " +
+                    "preloadRunning=0 limit=${tuning.maxActivePlayers} tier=${tuning.tier.label}"
+            )
+        }
+    }
+
+    /** 释放单个预载槽位（只影响预载路，绝不触碰主 Player）。 */
+    private fun releaseSlot(index: Int, event: String) {
+        preloadKeys[index] = null
+        val p = preloadPlayers[index] ?: return
+        runCatching { p.stop() }
+        runCatching { p.release() }
+        preloadPlayers[index] = null
+        Log.d(
+            TAG,
+            "preload RELEASE slot=$index event=$event players=${activePlayerCount()} " +
+                "limit=${tuning.maxActivePlayers} tier=${tuning.tier.label}"
+        )
+    }
+
+    /** 分级上限收紧或降级时释放多余槽位，保证活跃 ExoPlayer 数不超过设备上限。 */
+    private fun trimPreloadSlots() {
+        for (i in tuning.preloadSlots until MAX_PRELOAD_SLOTS) {
+            if (preloadPlayers[i] != null || preloadKeys[i] != null) releaseSlot(i, "trim")
+        }
+    }
+
+    private fun createPreloadPlayer(): ExoPlayer {
+        // 预载路：不出声、无 Surface、只写共享磁盘缓存；LoadControl 按设备分级收紧
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(tuning.preloadMinBufferMs, tuning.preloadMaxBufferMs, 1_000, 2_000)
+            .build()
+        return ExoPlayer.Builder(appContext)
+            .setLoadControl(loadControl)
+            .build()
+            .apply {
+                volume = 0f
+                repeatMode = Player.REPEAT_MODE_OFF
+            }
+    }
+
+    /**
+     * 预载门控 + 启动：
+     * 1. 滑动 / fling 中直接返回；
+     * 2. 主 Player 必须 READY 且正在播放，前方缓冲 ≥ 阈值（或已播完），否则挂起等待下一次检查；
+     * 3. 只保留请求列表前 [PlaybackTuning.preloadSlots] 条，懒创建槽位并 prepare（playWhenReady=false 仅缓冲）。
+     */
+    private fun maybeStartPendingPreload() {
+        if (feedScrolling) return
+        trimPreloadSlots()
+        val requests = pendingPreloads
+        if (requests.isEmpty() || tuning.preloadSlots <= 0) {
+            if (preloadKeys.any { it != null } || preloadPlayers.any { it != null }) {
+                pausePreload(release = true, event = "idleEmpty")
+            }
+            return
+        }
+        val state = player.playbackState
+        val ready = state == Player.STATE_READY || state == Player.STATE_ENDED
+        val bufferedAhead = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
+        val enough = state == Player.STATE_ENDED || bufferedAhead >= tuning.preloadMinBufferedAheadMs
+        if (!ready || !player.playWhenReady || !enough) {
+            val gate = "state=$state play=${player.playWhenReady} ahead=$bufferedAhead"
+            if (gate != lastGateLog) {
+                lastGateLog = gate
+                Log.d(
+                    TAG,
+                    "preload WAIT reason=bufferGate $gate minAhead=${tuning.preloadMinBufferedAheadMs} " +
+                        "tier=${tuning.tier.label}"
+                )
+            }
+            return
+        }
+        lastGateLog = ""
+        val wanted = requests.take(tuning.preloadSlots).map { it.cacheKey }.toSet()
+        // 不在本次请求内（或超出分级上限）的旧预载停止，多余实例立即释放
+        for (i in 0 until MAX_PRELOAD_SLOTS) {
+            val key = preloadKeys[i] ?: continue
+            if (i >= tuning.preloadSlots || key !in wanted) {
+                preloadKeys[i] = null
+                preloadPlayers[i]?.let { runCatching { it.stop() } }
+                if (i >= tuning.preloadSlots) {
+                    releaseSlot(i, "trim")
+                } else {
+                    Log.d(TAG, "preload STOP slot=$i key=$key (notWanted)")
+                }
+            }
+        }
+        requests.take(tuning.preloadSlots).forEach { request ->
+            if (request.cacheKey in failedPreloadKeys) return@forEach
+            if (preloadKeys.any { it == request.cacheKey }) return@forEach
+            val slot = (0 until tuning.preloadSlots).firstOrNull { preloadKeys[it] == null }
+                ?: return@forEach
+            val p = preloadPlayers[slot] ?: run {
+                val created = createPreloadPlayer()
+                preloadPlayers[slot] = created
+                Log.d(
+                    TAG,
+                    "preloadPlayer CREATE slot=$slot players=${activePlayerCount()} " +
+                        "limit=${tuning.maxActivePlayers} tier=${tuning.tier.label}"
+                )
+                created
+            }
+            preloadKeys[slot] = request.cacheKey
+            val start = SystemClock.uptimeMillis()
+            runCatching {
+                p.stop()
+                p.setMediaSource(
+                    buildMediaSource(request.streams, request.title, request.author, request.cacheKey)
+                )
+                p.prepare()
+                p.playWhenReady = false
+            }.onSuccess {
+                Log.d(
+                    TAG,
+                    "preload START slot=$slot key=${request.cacheKey} " +
+                        "costMs=${SystemClock.uptimeMillis() - start} players=${activePlayerCount()} " +
+                        "preloadRunning=${preloadRunningCount()}"
+                )
+            }.onFailure { e ->
+                // 恢复操作：预载路异常 / 被系统回收只释放该预载槽位，留待下次空闲重建；主 Player 完全不动
+                failedPreloadKeys.add(request.cacheKey)
+                releaseSlot(slot, "startFailed")
+                Log.w(TAG, "preload FAIL key=${request.cacheKey}: ${e.message}")
+            }
         }
     }
 
@@ -306,6 +514,8 @@ class PlayerController(
             .build()
 
     private fun beginLoad(speed: Float, startPositionMs: Long = 0L) {
+        // 计时起点取「页面决定切页」那一刻（invalidateFirstFrame）；直接 load 时以这里为准
+        if (loadStartedAtMs == 0L) loadStartedAtMs = SystemClock.uptimeMillis()
         _state.value = PlaybackState.Loading
         _progress.value = PlaybackProgress(positionMs = startPositionMs)
         _videoSize.value = VideoSize.UNKNOWN
@@ -315,11 +525,12 @@ class PlayerController(
 
     /**
      * 切到新视频时立即调用（解析播放地址之前）：撤下「首帧已就绪」标记并进入 Loading，
-     * 让界面立刻用封面占位盖住上一条视频残留画面，而不是等 beginLoad 才切换。
+     * 让界面立刻用占位盖住上一条视频残留画面，同时开始记录「切页 → 首帧」耗时。
      */
     fun invalidateFirstFrame() {
         _firstFrameRendered.value = false
         _state.value = PlaybackState.Loading
+        loadStartedAtMs = SystemClock.uptimeMillis()
     }
 
     /** 播放地址解析失败：状态落到 Error，界面可展示失败提示并支持点击重试。 */
@@ -343,9 +554,15 @@ class PlayerController(
 
     fun release() {
         tickerJob?.cancel()
+        preloadStartJob?.cancel()
+        pendingPreloads = emptyList()
         player.removeListener(listener)
         player.release()
-        preloadPlayers.forEach { runCatching { it.release() } }
+        for (i in 0 until MAX_PRELOAD_SLOTS) {
+            runCatching { preloadPlayers[i]?.release() }
+            preloadPlayers[i] = null
+            preloadKeys[i] = null
+        }
     }
 
     private fun startTicker() {
@@ -353,6 +570,8 @@ class PlayerController(
             while (true) {
                 delay(200L)
                 syncProgress()
+                // 缓冲可能在 READY 之后才涨过阈值：空闲时低频检查一次门控，满足后自动启动挂起的预载
+                if (!feedScrolling && pendingPreloads.isNotEmpty()) maybeStartPendingPreload()
             }
         }
     }
@@ -377,10 +596,12 @@ class PlayerController(
     }
 
     private companion object {
-        /** 预加载播放器槽位数：提前缓冲后面两条，连续快滑也能命中缓存。 */
-        const val PRELOAD_SLOTS = 2
+        /** 预载数组的物理上限（高端机 2 路）；实际允许路数由 [PlaybackTuning.preloadSlots] 决定。 */
+        const val MAX_PRELOAD_SLOTS = 2
 
         /** 媒体缓存上限：保留最近若干条看过的视频片段（含预加载开头），同时不占用过多手机空间。 */
         const val MAX_CACHE_BYTES = 256L * 1024 * 1024
+
+        const val TAG = "BiliFlowPlayback"
     }
 }

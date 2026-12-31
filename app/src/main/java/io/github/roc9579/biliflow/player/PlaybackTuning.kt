@@ -1,0 +1,165 @@
+package io.github.roc9579.biliflow.player
+
+import android.app.ActivityManager
+import android.content.Context
+
+/** 设备播放分级：只影响预载强度、抓帧分辨率与封面占位尺寸，不改变任何交互语义。 */
+enum class DeviceTier(val label: String) {
+    LOW("LOW"),
+    MID("MID"),
+    HIGH("HIGH")
+}
+
+/**
+ * 低端机播放降载策略（纯数据，可在单测中直接断言各档上限）。
+ *
+ * 约束：主 Player 永远唯一；预载路只写共享磁盘缓存，不参与渲染；
+ * 低端最多 1 路预载，滑动 / fling 期间释放预载 Player，回到空闲且主播放器缓冲达标后再按需重建。
+ */
+data class PlaybackTuning(
+    val tier: DeviceTier,
+    val memoryClassMb: Int,
+    val lowRamDevice: Boolean,
+    /** 允许同时存在的预载 Player 上限（不含主 Player）；低端 1、中端 1、高端 2。 */
+    val preloadSlots: Int,
+    /** 预载 Player 的 LoadControl 缓冲上下限（毫秒）：低端收紧，避免抢占主播放器带宽与 IO。 */
+    val preloadMinBufferMs: Int,
+    val preloadMaxBufferMs: Int,
+    /** 主播放器前方缓冲达到该值才允许启动预载，避免起播阶段与预载抢带宽。 */
+    val preloadMinBufferedAheadMs: Long,
+    /** 滑动停止后延迟多久再启动预载，避开落定动画与首帧渲染最吃资源的时刻。 */
+    val preloadIdleDelayMs: Long,
+    /** 滑动 / fling 期间是否直接释放预载 Player（低端 true：滑动中活跃 ExoPlayer 恒为 1）。 */
+    val releasePreloadOnScroll: Boolean,
+    /** 是否允许抓取 TextureView 帧作为占位底图（始终在后台线程、按 [freezeFrameDivisor] 下采样）。 */
+    val captureFrames: Boolean,
+    /** 抓帧下采样分母：4 表示 1/4 分辨率（低 / 中端），2 表示 1/2（高端）。 */
+    val freezeFrameDivisor: Int,
+    /** 内存中最多保留多少条视频的冻结帧。 */
+    val maxFreezeFrames: Int,
+    /** 封面占位请求的目标高度（像素）：按实际显示高度降采样，禁止 Size.ORIGINAL 全尺寸进内存。 */
+    val coverTargetHeightPx: Int,
+    /** 柔和占位是否启用全屏 RenderEffect 模糊（低 / 中端关闭，用低分辨率封面自然虚化替代）。 */
+    val softBlurEnabled: Boolean,
+    /** 一次最多预取多少张封面进 Coil 内存缓存。 */
+    val prefetchCoverLimit: Int
+) {
+    /** 设备分级允许同时存在的 ExoPlayer 总数上限：唯一主 Player + 预载路。 */
+    val maxActivePlayers: Int get() = 1 + preloadSlots
+
+    /** 与 [coverTargetHeightPx] 成 16:9 的封面请求宽度（B 站封面主体为 16:9）。 */
+    val coverRequestWidthPx: Int get() = (coverTargetHeightPx * 16 / 9).coerceAtLeast(1)
+}
+
+/**
+ * 按设备内存等级自动选择 [PlaybackTuning]。
+ *
+ * 分级依据：`ActivityManager.isLowRamDevice`、`memoryClass`（应用可用堆上限，随设备 RAM 档位变化）
+ * 与 `MemoryInfo.totalMem` 三者取更保守的一档；低端机阈值：低内存标记 / 堆 ≤192MB / 总内存 ≤3GB。
+ * 测试与真机对比时可用 [io.github.roc9579.biliflow.data.SettingsStore.preloadTierOverride] 强制档位。
+ */
+object DeviceTuning {
+    fun detect(context: Context, override: Int = 0): PlaybackTuning {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memoryClass = am?.memoryClass ?: 128
+        val lowRam = am?.isLowRamDevice ?: false
+        val totalMemMb = runCatching {
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            (info.totalMem / (1024L * 1024L)).toInt()
+        }.getOrDefault(0)
+        val screenH = context.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        return buildTuning(
+            tier = selectTier(memoryClass, lowRam, totalMemMb, override),
+            memoryClassMb = memoryClass,
+            lowRamDevice = lowRam,
+            screenHeightPx = screenH
+        )
+    }
+
+    /**
+     * 纯函数：按内存等级与覆盖档位选择设备分级（便于单测直接覆盖阈值）。
+     * 低端：低内存标记 / 堆 ≤192MB / 总内存 ≤3GB；中端：堆 ≤384MB / 总内存 ≤5GB；其余高端。
+     */
+    internal fun selectTier(
+        memoryClassMb: Int,
+        lowRamDevice: Boolean,
+        totalMemMb: Int,
+        override: Int = 0
+    ): DeviceTier {
+        val systemTier = when {
+            lowRamDevice || memoryClassMb <= 192 || totalMemMb in 1..3072 -> DeviceTier.LOW
+            memoryClassMb <= 384 || totalMemMb in 1..5120 -> DeviceTier.MID
+            else -> DeviceTier.HIGH
+        }
+        return when (override) {
+            1 -> DeviceTier.LOW
+            2 -> DeviceTier.MID
+            3 -> DeviceTier.HIGH
+            else -> systemTier
+        }
+    }
+
+    /** 纯函数：由分级与屏幕高度构造策略（真机对比与单测都走这里，保证策略只有一份）。 */
+    internal fun buildTuning(
+        tier: DeviceTier,
+        memoryClassMb: Int,
+        lowRamDevice: Boolean,
+        screenHeightPx: Int
+    ): PlaybackTuning {
+        val screenH = screenHeightPx.coerceAtLeast(1)
+        return when (tier) {
+            DeviceTier.LOW -> PlaybackTuning(
+                tier = tier,
+                memoryClassMb = memoryClassMb,
+                lowRamDevice = lowRamDevice,
+                preloadSlots = 1,
+                preloadMinBufferMs = 6_000,
+                preloadMaxBufferMs = 8_000,
+                preloadMinBufferedAheadMs = 4_000L,
+                preloadIdleDelayMs = 450L,
+                releasePreloadOnScroll = true,
+                captureFrames = true,
+                freezeFrameDivisor = 4,
+                maxFreezeFrames = 4,
+                coverTargetHeightPx = (screenH / 5).coerceAtLeast(240),
+                softBlurEnabled = false,
+                prefetchCoverLimit = 2
+            )
+            DeviceTier.MID -> PlaybackTuning(
+                tier = tier,
+                memoryClassMb = memoryClassMb,
+                lowRamDevice = lowRamDevice,
+                preloadSlots = 1,
+                preloadMinBufferMs = 8_000,
+                preloadMaxBufferMs = 12_000,
+                preloadMinBufferedAheadMs = 3_500L,
+                preloadIdleDelayMs = 350L,
+                releasePreloadOnScroll = false,
+                captureFrames = true,
+                freezeFrameDivisor = 4,
+                maxFreezeFrames = 6,
+                coverTargetHeightPx = (screenH / 3.5f).toInt().coerceAtLeast(240),
+                softBlurEnabled = false,
+                prefetchCoverLimit = 3
+            )
+            DeviceTier.HIGH -> PlaybackTuning(
+                tier = tier,
+                memoryClassMb = memoryClassMb,
+                lowRamDevice = lowRamDevice,
+                preloadSlots = 2,
+                preloadMinBufferMs = 12_000,
+                preloadMaxBufferMs = 16_000,
+                preloadMinBufferedAheadMs = 3_000L,
+                preloadIdleDelayMs = 250L,
+                releasePreloadOnScroll = false,
+                captureFrames = true,
+                freezeFrameDivisor = 2,
+                maxFreezeFrames = 8,
+                coverTargetHeightPx = (screenH / 2.5f).toInt().coerceAtLeast(240),
+                softBlurEnabled = true,
+                prefetchCoverLimit = 4
+            )
+        }
+    }
+}

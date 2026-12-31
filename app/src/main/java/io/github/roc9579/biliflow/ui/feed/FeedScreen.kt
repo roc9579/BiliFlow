@@ -3,6 +3,7 @@ package io.github.roc9579.biliflow.ui.feed
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.util.Log
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -133,11 +134,13 @@ import io.github.roc9579.biliflow.ui.drawer.DrawerSheet
 import io.github.roc9579.biliflow.ui.search.SearchScreen
 import io.github.roc9579.biliflow.ui.theme.BiliFlowTokens
 import io.github.roc9579.biliflow.ui.theme.IosMotion
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.koin.compose.koinInject
 import kotlin.math.roundToInt
 
@@ -306,51 +309,80 @@ fun FeedScreen(
     }
     val scope = rememberCoroutineScope()
 
-    /** 把封面按与 VideoPlaceholder 相同的 Size.ORIGINAL 请求预取进 Coil 内存缓存，切页 / 切来源时即时可见。 */
+    /**
+     * 把封面按与 VideoPlaceholder 完全一致的降采样尺寸请求进 Coil 内存缓存，切页 / 切来源时即时可见。
+     * 低端机只预取当前页前后 2 张（[PlaybackTuning.prefetchCoverLimit]），避免多张大 Bitmap 同时占内存。
+     */
     fun prefetchCovers(videos: List<VideoItem>) {
         val loader = SingletonImageLoader.get(context)
-        videos.forEach { video ->
+        val tuning = controller.tuning
+        val coverSize = Size(tuning.coverRequestWidthPx, tuning.coverTargetHeightPx)
+        videos.take(tuning.prefetchCoverLimit).forEach { video ->
             val url = video.coverUrl.takeIf { it.isNotBlank() } ?: return@forEach
             loader.enqueue(
                 ImageRequest.Builder(context)
                     .data(url)
-                    .size(Size.ORIGINAL)
+                    .size(coverSize)
                     .build()
             )
         }
     }
 
     /**
-     * 切换前抓取当前正在渲染的视频帧（半分辨率，约 5–10ms），作为旧页冻结底图。
-     * 相比网络封面占位，抓帧不依赖异步加载，切换瞬间不会出现黑帧或清晰大封面。
+     * 抓取当前正在渲染的视频帧作为占位底图（冻结帧）。
+     *
+     * 低端机降载（v0.20.0）：
+     * - 读回与亮度检测全部放到 [Dispatchers.Default] 后台线程，主线程不再同步阻塞；
+     * - 按设备分级下采样：低 / 中端 1/4 分辨率（≤1/4），高端 1/2，绝不抓全分辨率；
+     * - 抓帧耗时 / 分辨率 / 成败写入 logcat（tag `BiliFlowPlayback`），用于真机前后对比。
+     * 恢复操作：TextureView 不可用、未就绪或抓帧异常只返回 null，由降采样封面占位兜底，
+     * 不影响播放，也绝不重建 Player 或 PlayerView。
      */
-    fun captureCurrentFrame(): ImageBitmap? {
+    suspend fun captureCurrentFrame(): ImageBitmap? {
+        val tuning = controller.tuning
+        if (!tuning.captureFrames) return null
         val texture = playerTexture ?: return null
         if (!texture.isAvailable || texture.width <= 0 || texture.height <= 0) return null
-        return runCatching {
-            val frameWidth = (texture.width / 2).coerceAtLeast(1)
-            val frameHeight = (texture.height / 2).coerceAtLeast(1)
-            val bitmap = texture.getBitmap(frameWidth, frameHeight) ?: return null
-            // TextureView 在硬件视频层尚未就绪 / 刚切页时可能返回全黑位图：
-            // 抽样检测整体亮度，全黑就当作抓帧失败，改用已预取的虚化封面兜底，避免黑底
-            var luminance = 0L
-            var samples = 0
-            for (sy in 0 until 6) {
-                val y = (frameHeight - 1) * (sy * 2 + 1) / 12
-                for (sx in 0 until 6) {
-                    val x = (frameWidth - 1) * (sx * 2 + 1) / 12
-                    val pixel = bitmap.getPixel(x, y)
-                    luminance += ((pixel shr 16) and 0xFF) + ((pixel shr 8) and 0xFF) + (pixel and 0xFF)
-                    samples += 3
-                }
+        val srcWidth = texture.width
+        val srcHeight = texture.height
+        val start = android.os.SystemClock.uptimeMillis()
+        // 120ms 超时保护：极端情况下读回阻塞就放弃本帧（返回 null 由降采样封面兜底），
+        // 不拖慢切来源 / 抽屉等转场；后台线程上的读回自行结束，不会触碰主 Player。
+        val frame = withTimeoutOrNull(120L) {
+            withContext(Dispatchers.Default) {
+                runCatching {
+                    val frameWidth = (srcWidth / tuning.freezeFrameDivisor).coerceAtLeast(1)
+                    val frameHeight = (srcHeight / tuning.freezeFrameDivisor).coerceAtLeast(1)
+                    val bitmap = texture.getBitmap(frameWidth, frameHeight) ?: return@runCatching null
+                    // TextureView 在硬件视频层尚未就绪 / 刚切页时可能返回全黑位图：
+                    // 抽样检测整体亮度，全黑就当作抓帧失败，改用已预取的降采样封面兜底，避免黑底
+                    var luminance = 0L
+                    var samples = 0
+                    for (sy in 0 until 6) {
+                        val y = (frameHeight - 1) * (sy * 2 + 1) / 12
+                        for (sx in 0 until 6) {
+                            val x = (frameWidth - 1) * (sx * 2 + 1) / 12
+                            val pixel = bitmap.getPixel(x, y)
+                            luminance += ((pixel shr 16) and 0xFF) + ((pixel shr 8) and 0xFF) + (pixel and 0xFF)
+                            samples += 3
+                        }
+                    }
+                    if (samples == 0 || luminance / samples < 12) {
+                        bitmap.recycle()
+                        null
+                    } else {
+                        bitmap.asImageBitmap()
+                    }
+                }.getOrNull()
             }
-            if (samples == 0 || luminance / samples < 12) {
-                bitmap.recycle()
-                null
-            } else {
-                bitmap.asImageBitmap()
-            }
-        }.getOrNull()
+        }
+        Log.d(
+            TAG_PERF,
+            "captureFrame ok=${frame != null} size=${srcWidth / tuning.freezeFrameDivisor}x" +
+                "${srcHeight / tuning.freezeFrameDivisor} costMs=${android.os.SystemClock.uptimeMillis() - start} " +
+                "tier=${tuning.tier.label} thread=Default"
+        )
+        return frame
     }
 
     /** 记录视频当前播放进度（原地更新，不触发重组）；超过 24 条时淘汰最早的其它视频。 */
@@ -365,16 +397,17 @@ fun FeedScreen(
         }
     }
 
-    /** 记住某条视频最近一帧画面，作为再次滑回时的占位帧（最多保留 8 条）。 */
+    /** 记住某条视频最近一帧画面，作为再次滑回时的占位帧（上限按设备分级，低端最多 4 条）。 */
     fun storeLastFrame(videoId: String, frame: ImageBitmap?) {
         if (frame == null) return
         lastFrames.remove(videoId)
         lastFrames[videoId] = frame
-        while (lastFrames.size > 8) lastFrames.remove(lastFrames.keys.first())
+        val maxFrames = controller.tuning.maxFreezeFrames
+        while (lastFrames.size > maxFrames) lastFrames.remove(lastFrames.keys.first())
     }
 
-    /** 离开当前视频前保存：精确进度 + 当前画面帧。 */
-    fun saveCurrentVideoSnapshot(video: VideoItem?) {
+    /** 离开当前视频前保存：精确进度 + 当前画面帧（后台线程下采样抓帧，不阻塞主线程）。 */
+    suspend fun saveCurrentVideoSnapshot(video: VideoItem?) {
         if (video == null) return
         val player = controller.player
         rememberVideoProgress(video.id, player.currentPosition, player.duration.takeIf { it > 0L } ?: 0L)
@@ -1155,8 +1188,9 @@ fun FeedScreen(
         }
     }
 
-    // 预加载：提前解析后面两条视频的地址，并用无声播放器池把它们开头约 12s 写进共享磁盘缓存，
-    // 滑到任意一条时主播放器直接命中缓存秒开；同时提前把后面几条的封面加载进内存，切页时封面占位即时可见
+    // 预加载：提前解析后面两条视频的地址，并按设备分级写入媒体预载池（低端最多 1 路、高端 2 路）。
+    // 真正启动由 PlayerController 门控：滑动 / fling 中暂停，主播放器缓冲达标且空闲后才开始；
+    // 同时提前把后面几条的降采样封面加载进内存，切页时封面占位即时可见
     LaunchedEffect(currentPage, feedItems, settings.revision, activeRepository) {
         if (!settings.preloadEnabled) {
             controller.cancelPreload()
@@ -1189,11 +1223,11 @@ fun FeedScreen(
                 author = "@${next.author}"
             )
         }
-        // 实际预加载媒体数据（不只是解析地址）：后面两条开头写入共享缓存
+        // 登记预载请求（只记录意图）：由 PlayerController 按设备分级上限与缓冲门控决定实际启动路数
         controller.preloadVideos(requests)
     }
 
-    // 预取当前页前后几条视频的封面到 Coil 内存缓存：
+    // 预取当前页前后几条视频的降采样封面到 Coil 内存缓存（低端按 prefetchCoverLimit 截断）：
     // 滑动时相邻页直接显示已就绪的封面 / 冻结帧，不等待网络、不露黑底
     LaunchedEffect(currentPage, feedItems) {
         prefetchCovers(
@@ -1208,7 +1242,10 @@ fun FeedScreen(
 
     // 来源切换后的虚化占位在当前页首帧真正渲染完成后撤下；竖向滑动的下一页始终用清晰封面 / 冻结帧
     LaunchedEffect(firstFrameReady, playbackVideoId, currentVideo?.id) {
-        if (firstFrameReady && playbackVideoId == currentVideo?.id) sourceSwitchPlaceholder = false
+        if (firstFrameReady && playbackVideoId == currentVideo?.id) {
+            sourceSwitchPlaceholder = false
+            Log.d(TAG_PERF, "placeholderWithdraw video=${currentVideo?.id} tier=${controller.tuning.tier.label}")
+        }
     }
 
     // 旧页冻结底图在新页推入动画结束并稳定后再撤下：换列表 / 定位那一帧即使整页短暂被移到屏外，
@@ -1246,7 +1283,14 @@ fun FeedScreen(
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.isScrollInProgress }.collect { scrolling ->
             isPagerDragging = scrolling
-            if (scrolling && latestPartCid == 0L) saveCurrentVideoSnapshot(latestVideo)
+            // 滑动 / fling 期间暂停预载（低端直接释放预载 Player，活跃 ExoPlayer 恒为 1），
+            // 停稳且主播放器缓冲达标后才重新启动预载（门控在 PlayerController 内）
+            controller.onFeedScrolling(scrolling)
+            // 抓帧放到独立协程：collect 立即继续接收滚动状态，不被后台读回阻塞
+            if (scrolling && latestPartCid == 0L) {
+                val snapshotVideo = latestVideo
+                scope.launch { saveCurrentVideoSnapshot(snapshotVideo) }
+            }
         }
     }
 
@@ -1517,11 +1561,12 @@ fun FeedScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    // 兜底（抓帧失败，如 PiP 或极早期）：用虚化封面，不展示清晰大图
+                    // 兜底（抓帧失败，如 PiP 或极早期）：用降采样封面，不展示清晰大图
                     VideoPlaceholder(
                         video = outgoingVideo,
                         modifier = Modifier.fillMaxSize(),
-                        soft = true
+                        soft = true,
+                        tuning = controller.tuning
                     )
                 }
                 Box(
@@ -1599,7 +1644,8 @@ fun FeedScreen(
                                 VideoPlaceholder(
                                     video = currentVideo,
                                     modifier = Modifier.fillMaxSize(),
-                                    soft = sourceSwitchPlaceholder
+                                    soft = sourceSwitchPlaceholder,
+                                    tuning = controller.tuning
                                 )
                             }
                         }
@@ -1714,7 +1760,8 @@ fun FeedScreen(
                         VideoPlaceholder(
                             video = currentVideo,
                             modifier = Modifier.fillMaxSize(),
-                            soft = false
+                            soft = false,
+                            tuning = controller.tuning
                         )
                     }
                 }
@@ -2705,6 +2752,9 @@ private data class PlaybackMemory(
     val qualityQn: Int = 0,
     val currentQn: Int = 0
 )
+
+/** 与 PlayerController / FeedViewModel 共用的播放观测日志 tag，便于真机前后对比。 */
+private const val TAG_PERF = "BiliFlowPlayback"
 
 /** 倍速档位文字：去掉尾部的 0 与小数点（1f → "1"，0.75f → "0.75"，1.25f → "1.25"）。 */
 private fun formatSpeed(speed: Float): String =

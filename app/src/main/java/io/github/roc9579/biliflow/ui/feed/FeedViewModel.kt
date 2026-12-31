@@ -182,7 +182,11 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
                 "${video.bvid}_${if (partCid > 0L) partCid else video.cid}_${streams.currentQn}"
             }
         )
-        Log.d(TAG, "onPageChanged fromUrlCache=$fromCache player=${System.identityHashCode(player)}")
+        Log.d(
+            TAG,
+            "onPageChanged fromUrlCache=$fromCache player=${System.identityHashCode(player)} " +
+                "tier=${controller.tuning.tier.label} players=${controller.activePlayerCount()}"
+        )
         return PlayLoadResult(streams, fromCache, key)
     }
 

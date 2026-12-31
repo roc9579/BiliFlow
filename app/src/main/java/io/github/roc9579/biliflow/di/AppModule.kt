@@ -23,7 +23,8 @@ val appModule = module {
     single { QrLoginClient(get(), get()) }
     single { AccountSession(get(), get()) }
 
-    single { PlayerController(androidContext()) { get<CredentialStore>().cookieHeader() } }
+    // 第二个参数是 SettingsStore：只读取 preloadTierOverride 决定预载强度档位，主 Player 仍全局唯一
+    single { PlayerController(androidContext(), get()) { get<CredentialStore>().cookieHeader() } }
     // M2 默认接真实数据源；示例源保留为离线兜底，由 UI 在异常时切换
     single<FeedRepository> { BiliFeedRepository(get(), get(), get(), get()) }
 }

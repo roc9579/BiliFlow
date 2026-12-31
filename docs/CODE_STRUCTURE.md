@@ -1,0 +1,69 @@
+# 代码结构与开发流程
+
+> 交互与播放硬约束以 [UX_SPEC.md](UX_SPEC.md) 为准；功能细节见 [FEATURES.md](FEATURES.md)。
+
+## 目录结构
+
+```
+app/src/main/java/io/github/roc9579/biliflow/
+├── MainActivity.kt              # 入口、PiP、后台播放暂停
+├── BiliFlowApplication.kt       # Koin 初始化
+├── di/AppModule.kt              # 单例装配
+├── data/
+│   ├── FeedRepository.kt        # 分页仓储接口
+│   ├── BiliFeedRepository.kt    # 官方 Web 公开接口实现
+│   ├── SampleFeedRepository.kt  # 离线示例兜底
+│   ├── SettingsStore.kt         # 本地偏好、搜索历史与预载强度覆盖
+│   ├── model/                   # VideoItem / CommentPage / CustomFeedSpec 等
+│   └── remote/                  # BiliApiClient / BiliEndpoints / WbiSigner / BuvidProvider /
+│                                # CredentialStore / AccountSession / QrLoginClient / DanmakuXmlParser
+├── player/
+│   ├── PlayerController.kt      # 唯一主 ExoPlayer、共享磁盘缓存、分级预载池与门控
+│   ├── PlaybackTuning.kt        # 设备内存分级与降载策略（纯数据 + 纯函数）
+│   ├── PlaybackState.kt         # 播放状态机
+│   ├── PlaybackService.kt       # MediaSessionService 前台媒体会话
+│   ├── VideoPlayer.kt           # 常驻 PlayerView / TextureView
+│   └── VideoCoverLoader.kt      # 内置示例资源封面兜底
+└── ui/
+    ├── feed/                    # FeedScreen / FeedViewModel / GestureStateMachine / CommentSheet /
+    │                            # PlayerGestures / QuickActionPanel / SendDanmakuSheet / VideoDetailSheet
+    ├── drawer/                  # DrawerSheet（菜单 / 设置 / 关于）
+    ├── search/                  # SearchScreen（热搜 / 联想 / 分类结果）
+    ├── library/                 # LibraryScreen（历史 / 稍后再看 / 收藏夹有序卡片页）
+    ├── account/                 # AccountSheet / AuthorSheet / QrCodeImage
+    ├── components/              # VideoProgressBar / LiquidGlass / DanmakuLayer / PlayerFeedback /
+    │                            # VideoCardRow / AppIcons
+    └── theme/                   # DesignTokens / IosMotion / Theme
+.github/workflows/release.yml    # GitHub Actions 在线编译、签名与发布 Releases
+```
+
+## 分层约定
+
+- UI 只依赖 `FeedRepository` 抽象与 `PlayerController` / `FeedViewModel`；播放状态与事件归属集中在 Activity 作用域 `FeedViewModel`，全屏唯一 `ExoPlayer` 由 App 级单例 `PlayerController` 持有（与前台 `PlaybackService` 共用）。
+- 所有认证、签名与请求头细节集中在 `data/remote/`；新增公开接口登记在 `BiliEndpoints.kt`，新增偏好登记在 `SettingsStore.kt`。
+- 动效曲线统一在 `IosMotion`（弹簧物理 + iOS 缓动），配色统一在 `BiliFlowTokens`。
+- 手势阈值与状态迁移在纯 Kotlin 的 `GestureStateMachine`（不依赖 Compose，带单元测试）；设备分级与降载策略在 `PlaybackTuning.kt`（纯函数，带单元测试）。
+- 播放观测日志统一使用 tag `BiliFlowPlayback`：活跃 Player 数、预载 START / PAUSE / RELEASE、抓帧耗时、切页到首帧耗时。
+
+## 开发流程
+
+1. **需求与方案**：先记录到 `docs/需求方案.md`（按里程碑展开需求复述、交互设计、接口路线、风险与验证记录）；硬约束变更同步到 `docs/UX_SPEC.md`。
+2. **实现**：按「数据层 → 播放器 → UI → 动效 / 视觉」分层改动，优先复用既有抽象与约定。
+3. **验证**：
+   - `./gradlew assembleDebug testDebugUnitTest --offline` 确认编译与单测通过；
+   - `adb install -r` 安装到真机，用 `adb exec-out screencap -p`、`uiautomator dump`、`logcat -s BiliFlowPlayback` 验证页面、控件坐标、播放日志与异常；
+   - 检查 `logcat` 无 `FATAL EXCEPTION`，多页面与网络降级场景均可用。
+4. **版本与文档**：更新 `app/build.gradle.kts` 的 `versionCode` / `versionName`，同步 `README.md`、`docs/CHANGELOG.md`、`docs/需求方案.md` 与 `.workbuddy/memory/` 项目日志，如实记录验证范围与局限。
+5. **提交**：主分支 `main`，中文提交信息；本机 `.githooks/pre-commit` 会在提交前拦截疑似 Cookie / 密钥内容（通过 `git config core.hooksPath .githooks` 启用）。仓库只保存公开代码与文档，不保存账号凭据、Cookie、本地配置或签名密钥。
+6. **在线发版**：见 [RELEASE.md](RELEASE.md)。
+
+## 真机观测（v0.20.0）
+
+```bash
+# 活跃 ExoPlayer 数 / 预载启停 / 抓帧耗时 / 切页到首帧耗时
+adb logcat -c && adb logcat -s BiliFlowPlayback
+# 设备分级与预载强度覆盖（0 自动 / 1 低端 / 2 中端 / 3 高端，改后重启应用）
+# SettingsStore.preloadTierOverride 默认 0；真机对比低端档时可写入 shared_prefs 的 preload_tier_override
+# 解码器实例数（与日志中的 players 数对照）
+adb shell dumpsys media.codec | grep -c "decoder"
+```

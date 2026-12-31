@@ -1,0 +1,94 @@
+package io.github.roc9579.biliflow.player
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** 设备分级与低端机降载策略的纯逻辑单测（不依赖 Android 运行时）。 */
+class PlaybackTuningTest {
+
+    @Test
+    fun `low ram device is always low tier`() {
+        assertEquals(
+            DeviceTier.LOW,
+            DeviceTuning.selectTier(memoryClassMb = 512, lowRamDevice = true, totalMemMb = 8000)
+        )
+    }
+
+    @Test
+    fun `small heap or 3gb device maps to low tier`() {
+        assertEquals(DeviceTier.LOW, DeviceTuning.selectTier(128, false, 2048))
+        assertEquals(DeviceTier.LOW, DeviceTuning.selectTier(256, false, 3072))
+        assertEquals(DeviceTier.LOW, DeviceTuning.selectTier(192, false, 8192))
+    }
+
+    @Test
+    fun `4gb device maps to mid tier`() {
+        assertEquals(DeviceTier.MID, DeviceTuning.selectTier(256, false, 3800))
+        assertEquals(DeviceTier.MID, DeviceTuning.selectTier(384, false, 8192))
+    }
+
+    @Test
+    fun `flagship device maps to high tier`() {
+        assertEquals(DeviceTier.HIGH, DeviceTuning.selectTier(512, false, 8192))
+        assertEquals(DeviceTier.HIGH, DeviceTuning.selectTier(512, false, 12000))
+    }
+
+    @Test
+    fun `debug override forces tier`() {
+        assertEquals(DeviceTier.LOW, DeviceTuning.selectTier(512, false, 12000, override = 1))
+        assertEquals(DeviceTier.MID, DeviceTuning.selectTier(512, false, 12000, override = 2))
+        assertEquals(DeviceTier.HIGH, DeviceTuning.selectTier(128, false, 2048, override = 3))
+        // 非法 / 0 值回退自动分级
+        assertEquals(DeviceTier.HIGH, DeviceTuning.selectTier(512, false, 12000, override = 9))
+    }
+
+    @Test
+    fun `low tier keeps at most one preload slot and releases it on scroll`() {
+        val tuning = DeviceTuning.buildTuning(DeviceTier.LOW, 128, true, 2400)
+        assertTrue(tuning.preloadSlots <= 1)
+        assertEquals(2, tuning.maxActivePlayers)
+        assertTrue(tuning.releasePreloadOnScroll)
+        // 抓帧必须后台下采样到 ≤1/4 分辨率
+        assertTrue(tuning.captureFrames)
+        assertTrue(tuning.freezeFrameDivisor >= 4)
+        // 低端关闭全屏模糊，封面按显示高度降采样（≤ 屏幕高度 1/4）
+        assertFalse(tuning.softBlurEnabled)
+        assertTrue(tuning.coverTargetHeightPx <= 2400 / 4)
+        assertTrue(tuning.coverTargetHeightPx <= 480)
+        // 预载缓冲上限收紧到 8s，低于高端 16s
+        assertTrue(tuning.preloadMaxBufferMs <= 8_000)
+    }
+
+    @Test
+    fun `mid tier keeps one preload slot and quarter-res capture`() {
+        val tuning = DeviceTuning.buildTuning(DeviceTier.MID, 256, false, 2400)
+        assertEquals(1, tuning.preloadSlots)
+        assertEquals(2, tuning.maxActivePlayers)
+        assertEquals(4, tuning.freezeFrameDivisor)
+        assertFalse(tuning.softBlurEnabled)
+        assertTrue(tuning.coverTargetHeightPx <= 2400 / 3)
+    }
+
+    @Test
+    fun `high tier keeps two preload slots and half-res capture`() {
+        val tuning = DeviceTuning.buildTuning(DeviceTier.HIGH, 512, false, 2400)
+        assertEquals(2, tuning.preloadSlots)
+        assertEquals(3, tuning.maxActivePlayers)
+        assertEquals(2, tuning.freezeFrameDivisor)
+        assertTrue(tuning.softBlurEnabled)
+        assertTrue(tuning.coverTargetHeightPx <= 2400 / 2)
+    }
+
+    @Test
+    fun `cover request size keeps 16_9 aspect and minimum height`() {
+        val low = DeviceTuning.buildTuning(DeviceTier.LOW, 128, true, 720)
+        // 720/5 = 144 → 最小高度 240
+        assertEquals(240, low.coverTargetHeightPx)
+        assertEquals(240 * 16 / 9, low.coverRequestWidthPx)
+        val high = DeviceTuning.buildTuning(DeviceTier.HIGH, 512, false, 2400)
+        assertEquals(960, high.coverTargetHeightPx)
+        assertEquals(960 * 16 / 9, high.coverRequestWidthPx)
+    }
+}
