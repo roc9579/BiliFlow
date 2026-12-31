@@ -2155,10 +2155,8 @@ fun FeedScreen(
                         val desc = meta?.desc.orEmpty().trim()
                             .takeIf { raw -> raw.any { ch -> ch.isLetterOrDigit() } }.orEmpty()
                         val onlineText = onlineCounts[currentVideo.id]
-                        val infoLine = listOfNotNull(
-                            meta?.pubdate?.takeIf { it > 0L }?.let { formatPublishDate(it) },
-                            onlineText?.let { "${it}人正在看" }
-                        ).joinToString(" · ")
+                        val pubdateText = meta?.pubdate?.takeIf { it > 0L }?.let { formatPublishDate(it) }
+                        val infoStyle = countStyle.copy(fontSize = 11.sp)
                         Text(
                             text = currentVideo.title,
                             style = captionTextStyle,
@@ -2169,16 +2167,38 @@ fun FeedScreen(
                                 indication = null
                             ) { openDetailSheet() }
                         )
-                        // 官方视频信息行：发布时间 · 多少人正在看（每 30 秒刷新）
-                        if (infoLine.isNotEmpty()) {
+                        // 官方视频信息行：发布时间（精确到分钟）· 人头图标 + 多少人正在看（每 30 秒刷新）
+                        if (pubdateText != null || onlineText != null) {
                             Spacer(Modifier.height(h * 0.004f))
-                            Text(
-                                text = infoLine,
-                                // Apple 光学字号：辅助信息不低于 11sp，保证小屏可读性
-                                style = countStyle.copy(fontSize = 11.sp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (pubdateText != null) {
+                                    Text(
+                                        text = pubdateText,
+                                        // Apple 光学字号：辅助信息不低于 11sp，保证小屏可读性
+                                        style = infoStyle,
+                                        maxLines = 1
+                                    )
+                                }
+                                if (pubdateText != null && onlineText != null) {
+                                    Text(text = " · ", style = infoStyle, maxLines = 1)
+                                }
+                                if (onlineText != null) {
+                                    PersonCountIcon(
+                                        tint = countStyle.color,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        text = "${onlineText}人正在看",
+                                        style = infoStyle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                         // 详细简介默认折叠 2 行；点「展开」/ 简介 / 标题唤出底部视频详情面板
                         if (desc.isNotEmpty()) {
@@ -2890,12 +2910,12 @@ private data class VideoCaptionMeta(
     val seasonEpisodes: List<SeasonEpisode> = emptyList()
 )
 
-/** 官方风格发布时间：同年显示 MM-dd，跨年显示 yyyy-MM-dd。 */
+/** 官方风格发布时间（精确到分钟）：同年显示 MM-dd HH:mm，跨年显示 yyyy-MM-dd HH:mm。 */
 internal fun formatPublishDate(epochSec: Long): String {
     val date = java.util.Date(epochSec * 1000L)
     val now = java.util.Calendar.getInstance()
     val cal = java.util.Calendar.getInstance().apply { time = date }
     val pattern = if (cal.get(java.util.Calendar.YEAR) == now.get(java.util.Calendar.YEAR))
-        "MM-dd" else "yyyy-MM-dd"
+        "MM-dd HH:mm" else "yyyy-MM-dd HH:mm"
     return java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA).format(date)
 }

@@ -33,6 +33,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -65,7 +66,6 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -212,9 +212,9 @@ private val CommentDivider = Color.White.copy(alpha = 0.07f)
 
 /**
  * 合并后的视频信息 / 评论底部面板（原视频详情面板 + 评论面板合一）：
- * - 顶部居中「简介 | 评论」双页签（选中项浅粉下划线），左侧评论排序胶囊（仅评论页签）、右侧关闭；
- * - 简介页签按 B 站视频详情编排：作者信息与关注 → 标题与收起 → 播放 / 弹幕 / 发布时间 / 在看人数 / BV 号与转载声明
- *   → 简介正文 → 标签 → 点赞 / 不喜欢 / 投币 / 收藏 / 分享 → 合集 / 选集 → 相关推荐；
+ * - 顶部居中「简介 | 评论」双页签（13sp 小字号 + 浅粉下划线），右侧关闭；评论排序胶囊另起一行放在页签下方；
+ * - 简介页签按 B 站视频详情编排，并以浅底圆角卡片分区：作者 / 标题 / 统计（发布时间精确到分钟、人头图标 + 在看人数、BV 号与转载声明）
+ *   → 简介正文 + 小号紧凑标签 → 点赞 / 不喜欢 / 投币 / 收藏 / 分享 → 合集 / 选集 → 相关推荐；
  * - 评论页签保留原评论逻辑：主楼 / 楼中楼 / 排序 / 无限下拉 / 底部输入条（回复、表情、发送）；
  * - 弹出逻辑与配色逻辑不变：仍由 [computeCommentLayout] 决定面板高度并让视频上挤，
  *   顶部手柄与列表下拉同样走橡胶边界 + 动量投射 + 弹簧回弹，关闭走加速抛出；
@@ -804,53 +804,19 @@ fun VideoSheet(
                         )
                     }
 
-                    // 顶部栏：左侧评论排序胶囊（仅评论页签）/ 居中「简介 | 评论」双页签 / 右侧关闭（整栏支持下拉关闭）
+                    // 顶部栏：居中「简介 | 评论」双页签 / 右侧关闭（整栏支持下拉关闭）；评论排序胶囊另起一行放在页签下方
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(46.dp)
+                            .height(40.dp)
                             .then(handleDragModifier)
                             .padding(horizontal = 12.dp)
                     ) {
-                        if (tab == VideoSheetTab.Comments) {
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.CenterStart)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color.White.copy(alpha = 0.07f))
-                                    .padding(2.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                listOf("2" to "最热", "0" to "最新").forEach { (key, label) ->
-                                    val selected = sort == key
-                                    Text(
-                                        text = label,
-                                        color = if (selected) CommentText else CommentMuted,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
-                                            .clickable(
-                                                interactionSource = remember { MutableInteractionSource() },
-                                                indication = null
-                                            ) {
-                                                if (sort != key) {
-                                                    sort = key
-                                                    scope.launch { listState.scrollToItem(0) }
-                                                }
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
-                            }
-                        }
-
                         // 居中双页签：选中项柔白加粗 + 浅粉下划线，未选中粉灰；颜色过渡 240ms（UX_SPEC 元素进入 225–250ms）
                         Row(
                             modifier = Modifier.align(Alignment.Center),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(20.dp)
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             VideoSheetTab.entries.forEach { item ->
                                 val selected = tab == item
@@ -873,11 +839,11 @@ fun VideoSheet(
                                         Text(
                                             text = item.label,
                                             color = labelColor,
-                                            fontSize = 15.sp,
+                                            fontSize = 13.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                                         )
                                         if (item == VideoSheetTab.Comments && headerCount > 0) {
-                                            Spacer(Modifier.width(4.dp))
+                                            Spacer(Modifier.width(3.dp))
                                             Text(
                                                 text = formatCommentCount(headerCount),
                                                 color = CommentMuted,
@@ -885,11 +851,11 @@ fun VideoSheet(
                                             )
                                         }
                                     }
-                                    Spacer(Modifier.height(4.dp))
+                                    Spacer(Modifier.height(3.dp))
                                     Box(
                                         modifier = Modifier
-                                            .size(width = 18.dp, height = 3.dp)
-                                            .clip(RoundedCornerShape(1.5.dp))
+                                            .size(width = 14.dp, height = 2.dp)
+                                            .clip(RoundedCornerShape(1.dp))
                                             .background(
                                                 if (selected) BiliFlowTokens.BiliPink else Color.Transparent
                                             )
@@ -943,6 +909,44 @@ fun VideoSheet(
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                     } else {
+                    // 评论排序胶囊：位于「简介 | 评论」页签下方独立一行，不挤占页签栏
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.White.copy(alpha = 0.07f))
+                                .padding(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf("2" to "最热", "0" to "最新").forEach { (key, label) ->
+                                val selected = sort == key
+                                Text(
+                                    text = label,
+                                    color = if (selected) CommentText else CommentMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            if (sort != key) {
+                                                sort = key
+                                                scope.launch { listState.scrollToItem(0) }
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
                     // 评论列表 / 加载 / 错误 / 空态
                     when {
                         loading && comments.isEmpty() -> Box(
@@ -1658,225 +1662,259 @@ private fun VideoIntroContent(
 ) {
     LazyColumn(
         modifier = modifier.navigationBarsPadding(),
-        contentPadding = PaddingValues(bottom = 20.dp)
+        contentPadding = PaddingValues(top = 6.dp, bottom = 20.dp)
     ) {
-        item(key = "intro_author") {
-            IntroAuthorRow(
-                video = video,
-                profile = authorProfile,
-                following = following,
-                followBusy = followBusy,
-                onOpenAuthor = onOpenAuthor,
-                onFollow = onFollow
-            )
-        }
-        item(key = "intro_title") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 8.dp, top = 2.dp),
-                verticalAlignment = Alignment.Top
-            ) {
-                Text(
-                    text = video.title,
-                    color = CommentText,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    lineHeight = 24.sp,
-                    modifier = Modifier.weight(1f)
+        // 分区一：作者 / 标题 / 统计信息（同一张浅底圆角卡片）
+        item(key = "intro_header") {
+            IntroCard {
+                IntroAuthorRow(
+                    video = video,
+                    profile = authorProfile,
+                    following = following,
+                    followBusy = followBusy,
+                    onOpenAuthor = onOpenAuthor,
+                    onFollow = onFollow
                 )
-                // 右上角收起箭头：与关闭按钮一致走 dismissSheet，不改变面板弹出逻辑
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { onCollapse() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowUp,
-                        contentDescription = "收起简介",
-                        tint = CommentMuted,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-        }
-        item(key = "intro_meta") {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                // 第一行：播放 / 弹幕 / 发布时间 / 实时在看（窄屏自动换行）
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    IntroMetaItem(
-                        icon = { IntroSmallIcon(Icons.Filled.PlayArrow) },
-                        text = formatCount(intro.viewCount)
-                    )
-                    IntroMetaItem(
-                        icon = { DanmakuCountIcon() },
-                        text = formatCount(intro.danmakuCount)
-                    )
-                    if (intro.pubdate > 0L) {
-                        Text(
-                            text = formatPublishDate(intro.pubdate),
-                            color = CommentMuted,
-                            fontSize = 11.sp,
-                            maxLines = 1
-                        )
-                    }
-                    intro.onlineText?.let { online ->
-                        IntroMetaItem(
-                            icon = { IntroSmallIcon(Icons.Filled.Person) },
-                            text = "${online}人正在看"
-                        )
-                    }
-                }
-                // 第二行：BV 号 + 转载声明（自制视频才显示「未经作者授权禁止转载」）
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, top = 2.dp),
+                    verticalAlignment = Alignment.Top
                 ) {
                     Text(
-                        text = video.bvid,
-                        color = CommentMuted,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        text = video.title,
+                        color = CommentText,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 24.sp,
+                        modifier = Modifier.weight(1f)
                     )
-                    if (intro.copyright == 1) {
-                        Spacer(Modifier.width(10.dp))
-                        ProhibitIcon()
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "未经作者授权禁止转载",
-                            color = CommentMuted,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                    // 右上角收起箭头：与关闭按钮一致走 dismissSheet，不改变面板弹出逻辑
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onCollapse() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.KeyboardArrowUp,
+                            contentDescription = "收起简介",
+                            tint = CommentMuted,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
+                IntroMetaBlock(video = video, intro = intro)
             }
         }
-        if (intro.desc.isNotEmpty()) {
+        // 分区二：简介正文 + 话题标签
+        if (intro.desc.isNotEmpty() || intro.tags.isNotEmpty()) {
             item(key = "intro_desc") {
-                HorizontalDivider(
-                    color = CommentDivider,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
-                Text(
-                    text = intro.desc,
-                    color = CommentText,
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)
-                )
-            }
-        }
-        if (intro.tags.isNotEmpty()) {
-            item(key = "intro_tags") {
-                HorizontalDivider(
-                    color = CommentDivider,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    intro.tags.take(12).forEach { tag ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color.White.copy(alpha = 0.06f))
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(text = tag, color = CommentMuted, fontSize = 12.sp, maxLines = 1)
+                IntroCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 12.dp)
+                    ) {
+                        if (intro.desc.isNotEmpty()) {
+                            Text(
+                                text = intro.desc,
+                                color = CommentText,
+                                fontSize = 14.sp,
+                                lineHeight = 21.sp
+                            )
+                        }
+                        if (intro.desc.isNotEmpty() && intro.tags.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        if (intro.tags.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                intro.tags.take(12).forEach { tag ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(Color.White.copy(alpha = 0.07f))
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(text = tag, color = CommentMuted, fontSize = 11.sp, maxLines = 1)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        // 分区三：功能按钮行（点赞 / 不喜欢 / 投币 / 收藏 / 分享，激活态用浅粉强调色）
         item(key = "intro_actions") {
-            HorizontalDivider(
-                color = CommentDivider,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-            // 功能按钮行：点赞 / 不喜欢 / 投币 / 收藏 / 分享，激活态用浅粉强调色
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IntroActionItem(
-                    icon = if (intro.liked) AppIcons.ThumbUpFilled else AppIcons.ThumbUpOutline,
-                    label = if (intro.likeCount > 0) formatCount(intro.likeCount) else "点赞",
-                    active = intro.liked,
-                    onClick = onLike,
-                    modifier = Modifier.weight(1f)
-                )
-                IntroActionItem(
-                    icon = AppIcons.ThumbDownOutline,
-                    label = "不喜欢",
-                    active = intro.disliked,
-                    onClick = onDislike,
-                    modifier = Modifier.weight(1f)
-                )
-                IntroActionItem(
-                    icon = AppIcons.Coin,
-                    label = if (intro.coinCount > 0) formatCount(intro.coinCount) else "投币",
-                    active = intro.coined,
-                    onClick = onCoin,
-                    modifier = Modifier.weight(1f)
-                )
-                IntroActionItem(
-                    icon = if (intro.faved) AppIcons.StarFilled else AppIcons.StarOutline,
-                    label = if (intro.favoriteCount > 0) formatCount(intro.favoriteCount) else "收藏",
-                    active = intro.faved,
-                    onClick = onFavorite,
-                    modifier = Modifier.weight(1f)
-                )
-                IntroActionItem(
-                    icon = Icons.Filled.Share,
-                    label = if (intro.shareCount > 0) formatCount(intro.shareCount) else "分享",
-                    active = false,
-                    onClick = onShare,
-                    modifier = Modifier.weight(1f)
-                )
+            IntroCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IntroActionItem(
+                        icon = if (intro.liked) AppIcons.ThumbUpFilled else AppIcons.ThumbUpOutline,
+                        label = if (intro.likeCount > 0) formatCount(intro.likeCount) else "点赞",
+                        active = intro.liked,
+                        onClick = onLike,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IntroActionItem(
+                        icon = AppIcons.ThumbDownOutline,
+                        label = "不喜欢",
+                        active = intro.disliked,
+                        onClick = onDislike,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IntroActionItem(
+                        icon = AppIcons.Coin,
+                        label = if (intro.coinCount > 0) formatCount(intro.coinCount) else "投币",
+                        active = intro.coined,
+                        onClick = onCoin,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IntroActionItem(
+                        icon = if (intro.faved) AppIcons.StarFilled else AppIcons.StarOutline,
+                        label = if (intro.favoriteCount > 0) formatCount(intro.favoriteCount) else "收藏",
+                        active = intro.faved,
+                        onClick = onFavorite,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IntroActionItem(
+                        icon = Icons.Filled.Share,
+                        label = if (intro.shareCount > 0) formatCount(intro.shareCount) else "分享",
+                        active = false,
+                        onClick = onShare,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
+        // 分区四：合集 / 选集
         val hasSeason = intro.seasonTitle.isNotEmpty() && intro.seasonEpisodes.isNotEmpty()
         val hasParts = intro.parts.size > 1
         if (hasSeason || hasParts) {
             item(key = "intro_collection") {
-                IntroCollectionBlock(
-                    video = video,
-                    intro = intro,
-                    hasSeason = hasSeason,
-                    onSelectPart = onSelectPart,
-                    onOpenSeasonEpisode = onOpenSeasonEpisode
-                )
+                IntroCard {
+                    IntroCollectionBlock(
+                        video = video,
+                        intro = intro,
+                        hasSeason = hasSeason,
+                        onSelectPart = onSelectPart,
+                        onOpenSeasonEpisode = onOpenSeasonEpisode
+                    )
+                }
             }
         }
+        // 分区五：相关推荐（标题前浅粉小竖条作分区标识）
         if (intro.related.isNotEmpty()) {
             item(key = "intro_related_header") {
-                HorizontalDivider(
-                    color = CommentDivider,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
-                Text(
-                    text = "相关推荐",
-                    color = CommentText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 2.dp)
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 3.dp, height = 12.dp)
+                            .clip(RoundedCornerShape(1.5.dp))
+                            .background(BiliFlowTokens.BiliPink)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "相关推荐",
+                        color = CommentText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
             items(intro.related.take(20), key = { it.id }) { item ->
                 VideoCardRow(item) { onOpenRelated(item) }
+            }
+        }
+    }
+}
+
+/** 简介页分区卡片：浅底圆角容器，用留白与卡片边界替代整宽分隔线做简洁分区。 */
+@Composable
+private fun IntroCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.045f)),
+        content = content
+    )
+}
+
+/** 视频统计信息区：播放 / 弹幕 / 发布时间（精确到分钟）/ 人头图标 + 在看人数，下行 BV 号与转载声明。 */
+@Composable
+private fun IntroMetaBlock(video: VideoItem, intro: VideoIntroData) {
+    Column(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)) {
+        // 第一行：播放 / 弹幕 / 发布时间 / 实时在看（窄屏自动换行）
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            IntroMetaItem(
+                icon = { IntroSmallIcon(Icons.Filled.PlayArrow) },
+                text = formatCount(intro.viewCount)
+            )
+            IntroMetaItem(
+                icon = { DanmakuCountIcon() },
+                text = formatCount(intro.danmakuCount)
+            )
+            if (intro.pubdate > 0L) {
+                Text(
+                    text = formatPublishDate(intro.pubdate),
+                    color = CommentMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1
+                )
+            }
+            intro.onlineText?.let { online ->
+                IntroMetaItem(
+                    icon = { PersonCountIcon() },
+                    text = "${online}人正在看"
+                )
+            }
+        }
+        // 第二行：BV 号 + 转载声明（自制视频才显示「未经作者授权禁止转载」）
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = video.bvid,
+                color = CommentMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (intro.copyright == 1) {
+                Spacer(Modifier.width(10.dp))
+                ProhibitIcon()
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "未经作者授权禁止转载",
+                    color = CommentMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -1901,7 +1939,7 @@ private fun IntroAuthorRow(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onOpenAuthor() }
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -1997,6 +2035,33 @@ private fun IntroSmallIcon(icon: ImageVector) {
         tint = CommentMuted,
         modifier = Modifier.size(13.dp)
     )
+}
+
+/** 在看人数小图标：圆头 + 圆肩上身，轮廓清晰可辨（11–13dp 尺寸下仍完整）。 */
+@Composable
+internal fun PersonCountIcon(
+    tint: Color = CommentMuted,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier.size(13.dp)) {
+        val w = size.width
+        val h = size.height
+        // 头部
+        drawCircle(
+            color = tint,
+            radius = w * 0.20f,
+            center = Offset(w * 0.5f, h * 0.28f)
+        )
+        // 肩膀（上半椭圆）
+        drawArc(
+            color = tint,
+            startAngle = 180f,
+            sweepAngle = 180f,
+            useCenter = true,
+            topLeft = Offset(w * 0.12f, h * 0.56f),
+            size = Size(w * 0.76f, h * 0.46f)
+        )
+    }
 }
 
 /** 弹幕计数小图标：圆角矩形外框 + 两条短横线，对应参考图的弹幕标识。 */
@@ -2101,17 +2166,16 @@ private fun IntroCollectionBlock(
         (if (intro.activeCid > 0L) intro.parts.indexOfFirst { it.cid == intro.activeCid } else 0)
             .coerceAtLeast(0) + 1
     }
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color.White.copy(alpha = 0.05f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) { expanded = !expanded }
-                .padding(horizontal = 12.dp, vertical = 11.dp),
+                .padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
