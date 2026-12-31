@@ -15,8 +15,8 @@
 发版步骤：
 
 ```bash
-git tag v0.20.1 <commit>
-git push origin v0.20.1
+git tag v0.21.0 <commit>
+git push origin v0.21.0
 ```
 
 或在本仓库 **Actions → Build and Release APK → Run workflow** 手动触发（tag 留空则使用 `app/build.gradle.kts` 的 `versionName`）。
@@ -71,9 +71,10 @@ Release 包在设置 `BILIFLOW_KEYSTORE_PATH` / `BILIFLOW_KEYSTORE_PASSWORD` / `
 
 | 版本 | 发布时间 | 资产 | 说明 |
 | --- | --- | --- | --- |
+| [v0.21.0](https://github.com/roc9579/BiliFlow/releases/tag/v0.21.0) | 2026-12-31 | `BiliFlow-v0.21.0.apk`（20,357,920 字节） | 沿用 Secrets 正式密钥（证书 SHA-256 `56b087c9…5ef65` 与 v0.20.1 一致，可直接覆盖安装）；versionCode 24；run `52946052960`，作业约 4 分 08 秒 |
 | [v0.20.1](https://github.com/roc9579/BiliFlow/releases/tag/v0.20.1) | 2026-12-31 | `BiliFlow-v0.20.1.apk`（20,341,532 字节） | 沿用 Secrets 正式密钥（证书 SHA-256 `56b087c9…5ef65` 与 v0.20.0 一致，可直接覆盖安装）；versionCode 23；run `52941313278`，作业约 5 分 17 秒 |
 | [v0.20.0](https://github.com/roc9579/BiliFlow/releases/tag/v0.20.0) | 2026-12-31 | `BiliFlow-v0.20.0.apk`（20,341,536 字节） | 沿用 Secrets 正式密钥（证书 SHA-256 `56b087c9…5ef65` 与 v0.19.0 一致，可直接覆盖安装）；versionCode 22；run `52938546014`，作业 4 分 22 秒 |
 | [v0.19.0](https://github.com/roc9579/BiliFlow/releases/tag/v0.19.0) | 2026-12-30 | `BiliFlow-v0.19.0.apk`（20,325,152 字节） | 首次使用仓库 Secrets 正式密钥签名；versionCode 21；证书 SHA-256 `56b087c9…5ef65` |
 | [v0.13.0](https://github.com/roc9579/BiliFlow/releases/tag/v0.13.0) | 2026-12-29 | `BiliFlow-v0.13.0.apk`（约 20 MB） | 一次性 CI 密钥签名；验证 Actions 在线编译发版链路 |
 
-当前源码版本：**v0.20.1**（`versionCode 23`）已发布；后续版本沿用同一 Secrets 密钥即可保持签名一致。
+当前源码版本：**v0.21.0**（`versionCode 24`）已发布；后续版本沿用同一 Secrets 密钥即可保持签名一致。
