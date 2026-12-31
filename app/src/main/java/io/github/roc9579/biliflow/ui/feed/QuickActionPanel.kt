@@ -107,7 +107,7 @@ fun QuickActionPanel(
             if (interaction.faved) BiliFlowTokens.BiliPink else BiliFlowTokens.TextPrimary
         ) { onFavorite() })
         add(ActionItem(Icons.Filled.WatchLater, "稍后再看") { onWatchLater() })
-        add(ActionItem(Icons.Filled.Share, "分享") { systemShare() })
+        add(ActionItem(AppIcons.Share, "分享") { systemShare() })
         add(ActionItem(Icons.Filled.ContentCopy, "复制 BV") {
             if (bvid.isNotBlank()) copy(bvid, "BV 号") else onNotice("该视频暂无 BV 号")
         })

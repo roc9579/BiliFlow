@@ -1893,7 +1893,7 @@ private fun VideoIntroContent(
                         modifier = Modifier.weight(1f)
                     )
                     IntroActionItem(
-                        icon = Icons.Filled.Share,
+                        icon = AppIcons.Share,
                         label = if (intro.shareCount > 0) formatCount(intro.shareCount) else "分享",
                         active = false,
                         onClick = onShare,
