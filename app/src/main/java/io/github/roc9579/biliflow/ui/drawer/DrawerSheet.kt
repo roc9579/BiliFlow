@@ -1,5 +1,6 @@
 package io.github.roc9579.biliflow.ui.drawer
 
+import io.github.roc9579.biliflow.BuildConfig
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
@@ -651,7 +652,7 @@ private fun SettingSwitchRow(
 private fun AboutPage(onBack: () -> Unit) {
     Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
         SubPageHeader("关于 BiliFlow", onBack)
-        Text("版本 0.19.0 · 开源协议 GPL-3.0", color = BiliFlowTokens.TextPrimary, fontSize = 13.sp)
+        Text("版本 ${BuildConfig.VERSION_NAME} · 开源协议 GPL-3.0", color = BiliFlowTokens.TextPrimary, fontSize = 13.sp)
         Spacer(Modifier.height(12.dp))
         AboutBlock(
             "非官方声明",

@@ -58,6 +58,8 @@ android {
 
     buildFeatures {
         compose = true
+        // 关于页直接读取 BuildConfig.VERSION_NAME，避免软件内显示版本与 versionName 漂移
+        buildConfig = true
     }
 }
 
