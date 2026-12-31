@@ -77,6 +77,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -212,7 +213,8 @@ private val CommentDivider = Color.White.copy(alpha = 0.07f)
 
 /**
  * 合并后的视频信息 / 评论底部面板（原视频详情面板 + 评论面板合一）：
- * - 顶部居中「简介 | 评论」双页签（13sp 小字号 + 浅粉下划线），右侧关闭；评论排序胶囊另起一行放在页签下方；
+ * - 顶部居中「简介 | 评论」双页签（15sp + 浅粉下划线，上下间距收窄），右侧关闭；评论排序胶囊另起一行放在页签下方；
+ * - 面板支持向下拖拽（视频随面板一起下移）与向右横滑关闭，均带跟手位移、动量投射与弹簧回弹；
  * - 简介页签按 B 站视频详情编排，并以浅底圆角卡片分区：作者 / 标题 / 统计（发布时间精确到分钟、人头图标 + 在看人数、BV 号与转载声明）
  *   → 简介正文 + 小号紧凑标签 → 点赞 / 不喜欢 / 投币 / 收藏 / 分享 → 合集 / 选集 → 相关推荐；
  * - 评论页签保留原评论逻辑：主楼 / 楼中楼 / 排序 / 无限下拉 / 底部输入条（回复、表情、发送）；
@@ -245,7 +247,8 @@ fun VideoSheet(
     onOpenAuthor: () -> Unit = {},
     onSelectPart: (PagePart) -> Unit = {},
     onOpenSeasonEpisode: (SeasonEpisode) -> Unit = {},
-    onOpenRelated: (VideoItem) -> Unit = {}
+    onOpenRelated: (VideoItem) -> Unit = {},
+    onDragOffsetChange: (Float) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -285,6 +288,17 @@ fun VideoSheet(
     val dragThresholdPx = with(LocalDensity.current) { 96.dp.toPx() }
     val sheetHeightPx = with(LocalDensity.current) {
         (LocalConfiguration.current.screenHeightDp * heightFraction).dp.toPx().coerceAtLeast(1f)
+    }
+    // 横向右滑关闭：面板跟手右移，松手按位移 / 速度投射决定抛出关闭或弹簧回弹
+    val dragX = remember { Animatable(0f) }
+    val dragXRaw = remember { mutableFloatStateOf(0f) }
+    val sheetWidthPx = with(LocalDensity.current) {
+        LocalConfiguration.current.screenWidthDp.dp.toPx().coerceAtLeast(1f)
+    }
+
+    // 把面板纵向位移实时回传给刷流页，让视频随面板下拉一起下移（更跟手）
+    LaunchedEffect(dragOffset) {
+        snapshotFlow { dragOffset.value }.collect { onDragOffsetChange(it) }
     }
 
     fun dismissSheet() {
@@ -364,6 +378,34 @@ fun VideoSheet(
             } else {
                 // 原地回弹：把松手速度交接给弹簧，从当前位置与速度继续
                 dragOffset.animateTo(
+                    targetValue = 0f,
+                    animationSpec = IosMotion.SheetSpring,
+                    initialVelocity = velocity
+                )
+            }
+        }
+    }
+
+    val horizontalDragState = rememberDraggableState { delta ->
+        scope.launch {
+            val raw = dragXRaw.floatValue + delta
+            dragXRaw.floatValue = raw
+            val next = if (raw >= 0f) raw.coerceAtMost(sheetWidthPx) else -IosMotion.rubberBand(-raw, sheetWidthPx)
+            dragX.snapTo(next)
+        }
+    }
+
+    fun settleHorizontalDrag(velocity: Float) {
+        dragXRaw.floatValue = 0f
+        scope.launch {
+            if (IosMotion.shouldDismiss(dragX.value, velocity, dragThresholdPx)) {
+                dragX.animateTo(
+                    targetValue = sheetWidthPx,
+                    animationSpec = tween(180, easing = IosMotion.Accelerate)
+                )
+                dismissSheet()
+            } else {
+                dragX.animateTo(
                     targetValue = 0f,
                     animationSpec = IosMotion.SheetSpring,
                     initialVelocity = velocity
@@ -505,7 +547,9 @@ fun VideoSheet(
         if (visible) {
             // 重新打开前复位上次拖拽位移，避免面板从屏幕外出现
             dragRaw.floatValue = 0f
+            dragXRaw.floatValue = 0f
             if (dragOffset.value != 0f) dragOffset.snapTo(0f)
+            if (dragX.value != 0f) dragX.snapTo(0f)
         } else {
             showEmoji = false
             replyTarget = null
@@ -516,6 +560,8 @@ fun VideoSheet(
             delay(320)
             dragRaw.floatValue = 0f
             dragOffset.snapTo(0f)
+            dragXRaw.floatValue = 0f
+            dragX.snapTo(0f)
         }
     }
 
@@ -767,7 +813,19 @@ fun VideoSheet(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { translationY = dragOffset.value }
+                    .graphicsLayer {
+                        translationY = dragOffset.value
+                        translationX = dragX.value
+                    }
+                    .draggable(
+                        state = horizontalDragState,
+                        orientation = Orientation.Horizontal,
+                        onDragStarted = {
+                            dragXRaw.floatValue = dragX.value
+                            scope.launch { dragX.stop() }
+                        },
+                        onDragStopped = { velocity -> settleHorizontalDrag(velocity) }
+                    )
             ) {
                 Column(
                     modifier = Modifier
@@ -808,7 +866,7 @@ fun VideoSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(40.dp)
+                            .height(36.dp)
                             .then(handleDragModifier)
                             .padding(horizontal = 12.dp)
                     ) {
@@ -833,13 +891,13 @@ fun VideoSheet(
                                             interactionSource = remember { MutableInteractionSource() },
                                             indication = null
                                         ) { if (!selected) onTabChange(item) }
-                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        .padding(horizontal = 4.dp, vertical = 0.dp)
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
                                             text = item.label,
                                             color = labelColor,
-                                            fontSize = 13.sp,
+                                            fontSize = 15.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                                         )
                                         if (item == VideoSheetTab.Comments && headerCount > 0) {
@@ -851,10 +909,10 @@ fun VideoSheet(
                                             )
                                         }
                                     }
-                                    Spacer(Modifier.height(3.dp))
+                                    Spacer(Modifier.height(2.dp))
                                     Box(
                                         modifier = Modifier
-                                            .size(width = 14.dp, height = 2.dp)
+                                            .size(width = 16.dp, height = 2.dp)
                                             .clip(RoundedCornerShape(1.dp))
                                             .background(
                                                 if (selected) BiliFlowTokens.BiliPink else Color.Transparent
@@ -1372,7 +1430,7 @@ private fun CommentRow(
                 onClick = onClick,
                 onLongClick = onLongPress
             )
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .padding(horizontal = 16.dp, vertical = 7.dp)
     ) {
         CommentAvatar(name = comment.author, url = comment.authorAvatar, size = 36.dp)
         Spacer(Modifier.width(10.dp))
@@ -1403,14 +1461,14 @@ private fun CommentRow(
                     }
                 }
             }
-            Spacer(Modifier.height(3.dp))
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = comment.content,
                 color = CommentText,
                 fontSize = 15.sp,
-                lineHeight = 21.sp
+                lineHeight = 20.sp
             )
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(3.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (comment.timeText.isNotBlank()) {
                     Text(comment.timeText, color = CommentMuted.copy(alpha = 0.86f), fontSize = 11.sp)
@@ -1427,7 +1485,7 @@ private fun CommentRow(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
                         ) { onReply() }
-                        .padding(vertical = 6.dp, horizontal = 4.dp)
+                        .padding(vertical = 4.dp, horizontal = 4.dp)
                 )
                 if (isOwn) {
                     Text(
@@ -1440,7 +1498,7 @@ private fun CommentRow(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) { onDelete() }
-                            .padding(vertical = 6.dp, horizontal = 4.dp)
+                            .padding(vertical = 4.dp, horizontal = 4.dp)
                     )
                 }
             }
@@ -1470,7 +1528,7 @@ private fun ReplyRow(
                 onClick = {},
                 onLongClick = onLongPress
             )
-            .padding(vertical = 6.dp)
+            .padding(vertical = 4.dp)
     ) {
         CommentAvatar(name = reply.author, url = reply.authorAvatar, size = 22.dp)
         Spacer(Modifier.width(8.dp))
@@ -1501,14 +1559,14 @@ private fun ReplyRow(
                     }
                 }
             }
-            Spacer(Modifier.height(2.dp))
+            Spacer(Modifier.height(1.dp))
             Text(
                 text = reply.content,
                 color = CommentText.copy(alpha = 0.94f),
                 fontSize = 13.5.sp,
-                lineHeight = 19.sp
+                lineHeight = 17.sp
             )
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(2.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (reply.timeText.isNotBlank()) {
                     Text(reply.timeText, color = CommentMuted.copy(alpha = 0.82f), fontSize = 10.5.sp)
@@ -1525,7 +1583,7 @@ private fun ReplyRow(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
                         ) { onReply() }
-                        .padding(vertical = 5.dp, horizontal = 3.dp)
+                        .padding(vertical = 3.dp, horizontal = 3.dp)
                 )
                 if (isOwn) {
                     Text(
@@ -1538,7 +1596,7 @@ private fun ReplyRow(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) { onDelete() }
-                            .padding(vertical = 5.dp, horizontal = 3.dp)
+                            .padding(vertical = 3.dp, horizontal = 3.dp)
                     )
                 }
             }
@@ -1662,7 +1720,7 @@ private fun VideoIntroContent(
 ) {
     LazyColumn(
         modifier = modifier.navigationBarsPadding(),
-        contentPadding = PaddingValues(top = 6.dp, bottom = 20.dp)
+        contentPadding = PaddingValues(top = 2.dp, bottom = 16.dp)
     ) {
         // 分区一：作者 / 标题 / 统计信息（同一张浅底圆角卡片）
         item(key = "intro_header") {
@@ -1718,7 +1776,7 @@ private fun VideoIntroContent(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 12.dp)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
                     ) {
                         if (intro.desc.isNotEmpty()) {
                             Text(
@@ -1729,12 +1787,12 @@ private fun VideoIntroContent(
                             )
                         }
                         if (intro.desc.isNotEmpty() && intro.tags.isNotEmpty()) {
-                            Spacer(Modifier.height(10.dp))
+                            Spacer(Modifier.height(8.dp))
                         }
                         if (intro.tags.isNotEmpty()) {
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 intro.tags.take(12).forEach { tag ->
                                     Box(
@@ -1853,7 +1911,7 @@ private fun IntroCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .padding(horizontal = 12.dp, vertical = 3.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White.copy(alpha = 0.045f)),
         content = content
@@ -1863,7 +1921,7 @@ private fun IntroCard(
 /** 视频统计信息区：播放 / 弹幕 / 发布时间（精确到分钟）/ 人头图标 + 在看人数，下行 BV 号与转载声明。 */
 @Composable
 private fun IntroMetaBlock(video: VideoItem, intro: VideoIntroData) {
-    Column(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp)) {
         // 第一行：播放 / 弹幕 / 发布时间 / 实时在看（窄屏自动换行）
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1939,7 +1997,7 @@ private fun IntroAuthorRow(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
             ) { onOpenAuthor() }
-            .padding(horizontal = 12.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -2166,7 +2224,28 @@ private fun IntroCollectionBlock(
         (if (intro.activeCid > 0L) intro.parts.indexOfFirst { it.cid == intro.activeCid } else 0)
             .coerceAtLeast(0) + 1
     }
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
+        // 分区标识：与「相关推荐」一致的浅粉竖条 + 分区名
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 3.dp, height = 12.dp)
+                    .clip(RoundedCornerShape(1.5.dp))
+                    .background(BiliFlowTokens.BiliPink)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (hasSeason) "合集" else "选集",
+                color = CommentText,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2175,14 +2254,14 @@ private fun IntroCollectionBlock(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) { expanded = !expanded }
-                .padding(horizontal = 10.dp, vertical = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (hasSeason) "合集 · ${intro.seasonTitle}" else "选集 · ${intro.parts.size}P",
+                text = if (hasSeason) intro.seasonTitle.ifBlank { "合集" } else "共 ${intro.parts.size} P",
                 color = CommentText,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -2197,7 +2276,7 @@ private fun IntroCollectionBlock(
             )
         }
         if (expanded) {
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(2.dp))
             if (hasSeason) {
                 intro.seasonEpisodes.take(60).forEachIndexed { index, episode ->
                     val active = episode.bvid == video.bvid &&

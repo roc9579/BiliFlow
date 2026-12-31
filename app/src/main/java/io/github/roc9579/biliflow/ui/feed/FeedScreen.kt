@@ -742,6 +742,8 @@ fun FeedScreen(
     var showComments by remember { mutableStateOf(false) }
     /** 合并面板当前页签：双击 / 评论按钮打开评论页签，点标题 / 简介 / 展开 / 选集打开简介页签 */
     var sheetTab by remember { mutableStateOf(VideoSheetTab.Intro) }
+    // 面板纵向拖拽位移（px）：由 VideoSheet 实时回传，让视频随面板下拉一起下移，跟手不脱节
+    var sheetDragPx by remember { mutableFloatStateOf(0f) }
     // 长按下滑锁定的实时进度 0..1，驱动右下角速度按钮的圆环动画
     var lockProgress by remember { mutableFloatStateOf(0f) }
     var glassRects by remember { mutableStateOf(List(6) { Rect.Zero }) }
@@ -1671,8 +1673,10 @@ fun FeedScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            if (sheetFraction > 0.001f) {
-                                translationY = size.height * commentLayout.videoLiftFraction * sheetFraction
+                            if (sheetFraction > 0.001f || sheetDragPx > 0f) {
+                                // 面板展开时视频上挤；下拉面板时视频按手指位移同步下移（最多回到原位，不越过屏幕中心）
+                                translationY = (size.height * commentLayout.videoLiftFraction * sheetFraction + sheetDragPx)
+                                    .coerceAtMost(0f)
                             }
                         }
                 ) {
@@ -2614,6 +2618,7 @@ fun FeedScreen(
                     seasonEpisodes = meta?.seasonEpisodes.orEmpty(),
                     related = relatedCache[sheetVideo.id].orEmpty()
                 ),
+                onDragOffsetChange = { sheetDragPx = it },
                 onDismiss = {
                     showComments = false
                     captionExpanded = false
