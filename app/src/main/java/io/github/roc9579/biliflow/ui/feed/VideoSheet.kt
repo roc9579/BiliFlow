@@ -218,7 +218,7 @@ private val CommentDivider = Color.White.copy(alpha = 0.07f)
  * 合并后的视频信息 / 评论底部面板（原视频详情面板 + 评论面板合一）：
  * - 顶部居中「简介 | 评论」双页签（15sp，选中态用玻璃胶囊区分、无下划线，贴近顶部横杠），右侧关闭；评论排序胶囊另起一行放在页签下方；
  * - 面板采用 Liquid Glass 玻璃质感：半透暖粉深色渐变底 + 顶部高光描边；简介内容直接铺在玻璃底上，只用留白与细分隔线分区，不再嵌套玻璃卡片；
- * - 面板支持向下拖拽（视频随面板一起下移）与向右横滑关闭，均带跟手位移、动量投射与弹簧回弹；
+ * - 面板支持向下拖拽（视频随面板一起下移）；向右横滑同样映射为面板向下位移（模拟下拉退出，面板不横移），均带跟手位移、动量投射与弹簧回弹；
  * - 简介页签按 B 站视频详情编排，并以浅底圆角卡片分区：作者 / 标题 / 统计（发布时间精确到分钟、人头图标 + 在看人数、BV 号与转载声明）
  *   → 简介正文 + 小号紧凑标签 → 点赞 / 不喜欢 / 投币 / 收藏 / 分享 → 合集 / 选集 → 相关推荐；
  * - 评论页签保留原评论逻辑：主楼 / 楼中楼 / 排序 / 无限下拉 / 底部输入条（回复、表情、发送）；
@@ -293,12 +293,7 @@ fun VideoSheet(
     val sheetHeightPx = with(LocalDensity.current) {
         (LocalConfiguration.current.screenHeightDp * heightFraction).dp.toPx().coerceAtLeast(1f)
     }
-    // 横向右滑关闭：面板跟手右移，松手按位移 / 速度投射决定抛出关闭或弹簧回弹
-    val dragX = remember { Animatable(0f) }
-    val dragXRaw = remember { mutableFloatStateOf(0f) }
-    val sheetWidthPx = with(LocalDensity.current) {
-        LocalConfiguration.current.screenWidthDp.dp.toPx().coerceAtLeast(1f)
-    }
+    // 右滑关闭：向右横滑不横移面板，而是映射为面板向下位移（与下拉同一套物理，模拟下拉退出）
 
     // 把面板纵向位移实时回传给刷流页，让视频随面板下拉一起下移（更跟手）
     LaunchedEffect(dragOffset) {
@@ -355,15 +350,18 @@ fun VideoSheet(
         }
     }
 
-    // 手柄拖拽：向下 1:1 跟手，向上越界走橡胶阻力；松手后按动量投射决定关闭或弹簧回弹
-    val dragState = rememberDraggableState { delta ->
+    // 面板纵向位移统一入口：手柄 / 列表下拉 / 向右横滑都走这里
+    // 向下 1:1 跟手（最多到面板高度），向上越界走橡胶阻力；松手后按动量投射决定关闭或弹簧回弹
+    fun applySheetRaw(rawDelta: Float) {
         scope.launch {
-            val raw = (dragRaw.floatValue + delta).coerceAtMost(sheetHeightPx)
+            val raw = (dragRaw.floatValue + rawDelta).coerceAtMost(sheetHeightPx)
             dragRaw.floatValue = raw
             val next = if (raw >= 0f) raw else -IosMotion.rubberBand(-raw, sheetHeightPx)
             dragOffset.snapTo(next)
         }
     }
+
+    val dragState = rememberDraggableState { delta -> applySheetRaw(delta) }
 
     // 每次结算递增：松手兜底逻辑据此判断本次手势是否已由嵌套滚动 / 手柄拖拽结算过
     var settleSeq by remember { mutableIntStateOf(0) }
@@ -390,32 +388,10 @@ fun VideoSheet(
         }
     }
 
-    val horizontalDragState = rememberDraggableState { delta ->
-        scope.launch {
-            val raw = dragXRaw.floatValue + delta
-            dragXRaw.floatValue = raw
-            val next = if (raw >= 0f) raw.coerceAtMost(sheetWidthPx) else -IosMotion.rubberBand(-raw, sheetWidthPx)
-            dragX.snapTo(next)
-        }
-    }
-
-    fun settleHorizontalDrag(velocity: Float) {
-        dragXRaw.floatValue = 0f
-        scope.launch {
-            if (IosMotion.shouldDismiss(dragX.value, velocity, dragThresholdPx)) {
-                dragX.animateTo(
-                    targetValue = sheetWidthPx,
-                    animationSpec = tween(180, easing = IosMotion.Accelerate)
-                )
-                dismissSheet()
-            } else {
-                dragX.animateTo(
-                    targetValue = 0f,
-                    animationSpec = IosMotion.SheetSpring,
-                    initialVelocity = velocity
-                )
-            }
-        }
+    // 向右横滑（delta > 0）映射为向下拉：面板底部跟随手指下移，松手走同一套下拉结算；
+    // 向左横滑不响应。横滑速度（右为正）与下拉速度（下为正）同号，可直接交给 settleSheetDrag。
+    val sideSwipeDragState = rememberDraggableState { delta ->
+        if (delta > 0f) applySheetRaw(delta)
     }
 
     fun reportCount(nextTotal: Int) {
@@ -551,9 +527,7 @@ fun VideoSheet(
         if (visible) {
             // 重新打开前复位上次拖拽位移，避免面板从屏幕外出现
             dragRaw.floatValue = 0f
-            dragXRaw.floatValue = 0f
             if (dragOffset.value != 0f) dragOffset.snapTo(0f)
-            if (dragX.value != 0f) dragX.snapTo(0f)
         } else {
             showEmoji = false
             replyTarget = null
@@ -564,8 +538,6 @@ fun VideoSheet(
             delay(320)
             dragRaw.floatValue = 0f
             dragOffset.snapTo(0f)
-            dragXRaw.floatValue = 0f
-            dragX.snapTo(0f)
         }
     }
 
@@ -818,17 +790,17 @@ fun VideoSheet(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
+                        // 面板只做纵向位移（下拉 / 向右横滑都向下走），不再横移
                         translationY = dragOffset.value
-                        translationX = dragX.value
                     }
                     .draggable(
-                        state = horizontalDragState,
+                        state = sideSwipeDragState,
                         orientation = Orientation.Horizontal,
                         onDragStarted = {
-                            dragXRaw.floatValue = dragX.value
-                            scope.launch { dragX.stop() }
+                            dragRaw.floatValue = dragOffset.value.coerceAtLeast(0f)
+                            scope.launch { dragOffset.stop() }
                         },
-                        onDragStopped = { velocity -> settleHorizontalDrag(velocity) }
+                        onDragStopped = { velocity -> settleSheetDrag(velocity.coerceAtLeast(0f)) }
                     )
             ) {
                 Column(

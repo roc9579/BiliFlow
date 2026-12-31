@@ -98,8 +98,9 @@ fun DrawerSheet(
     // 抽屉开合进度：0 收起、1 完全展开；驱动左侧面板滑入与遮罩淡入
     val panelProgress = remember { Animatable(0f) }
     val showContent by remember { derivedStateOf { visible || panelProgress.value > 0.001f } }
-    // 向左滑动关闭抽屉（Apple 流体手势）：1:1 跟手、两侧越界走橡胶阻力、
-    // 松手按动量投射 + 释放速度决定关闭或弹簧回弹，可中途反向打断
+    // 仅向左滑动关闭抽屉（Apple 流体手势）：1:1 跟手、拖过面板宽度走橡胶阻力、
+    // 松手按动量投射 + 释放速度决定关闭或弹簧回弹，可中途反向打断；
+    // 向右拖拽（raw > 0）一律不产生位移，避免侧边栏卡片被右滑带走
     val dismiss by rememberUpdatedState(onDismiss)
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -110,13 +111,14 @@ fun DrawerSheet(
     val settleDrag = remember { Animatable(0f) }
 
     fun applyDrag(raw: Float) {
-        dragRaw = raw
-        dragPx = when {
-            // 向右拖过关闭位置：橡胶阻力，越拉越沉
-            raw > 0f -> IosMotion.rubberBand(raw, drawerWidthPx)
-            // 向左拖过面板宽度：同样按橡胶边界衰减，不硬截断
-            raw < -drawerWidthPx -> -drawerWidthPx - IosMotion.rubberBand(-raw - drawerWidthPx, drawerWidthPx)
-            else -> raw
+        // 只接受关闭方向（向左，raw <= 0）：向右拖拽直接钳到 0，面板不跟随、不产生橡胶位移
+        val clamped = raw.coerceAtMost(0f)
+        dragRaw = clamped
+        dragPx = if (clamped < -drawerWidthPx) {
+            // 向左拖过面板宽度：按橡胶边界衰减，不硬截断
+            -drawerWidthPx - IosMotion.rubberBand(-clamped - drawerWidthPx, drawerWidthPx)
+        } else {
+            clamped
         }
     }
 
