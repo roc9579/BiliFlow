@@ -1415,8 +1415,13 @@ fun FeedScreen(
     var rootRect by remember { mutableStateOf(Rect.Zero) }
     var qualityAnchor by remember { mutableStateOf(Rect.Zero) }
     var speedAnchor by remember { mutableStateOf(Rect.Zero) }
-    /** 音频行（BGM / 原声）在根坐标系中的位置：静音玻璃按钮据此与音频行横向对齐 */
-    var audioRowAnchor by remember { mutableStateOf(Rect.Zero) }
+    /**
+     * 音频行（BGM / 原声）中线在「页面容器内」的 y（px）：静音玻璃按钮据此与音频行横向对齐。
+     * 用页内相对坐标（而非根坐标）记录，翻页滚动时该值不变，不会像根坐标那样记到滚动中途的位置。
+     */
+    var audioRowCenterY by remember { mutableFloatStateOf(0f) }
+    /** 进度条轨道末端在根坐标系中的 x（px）：静音玻璃按钮圆心横向锚定在轨道末端 */
+    var trackEndX by remember { mutableFloatStateOf(0f) }
     // 弹幕：只读公开列表 + 本地开关（偏好持久化）
     var danmakuEnabled by remember { mutableStateOf(settings.danmakuEnabled) }
     var danmakuItems by remember { mutableStateOf(emptyList<DanmakuItem>()) }
@@ -2875,10 +2880,13 @@ fun FeedScreen(
             val previewCoversPage = page == previewPage && previewVideo?.id != null &&
                 previewFirstFrame && controller.previewVideoId == previewVideo?.id
             val hidesContent = isVisualPage || previewCoversPage
+            // 页面容器在根坐标系中的顶边：用于把子元素根坐标换算成页内相对坐标（翻页滚动时不变）
+            var pageTopRootY by remember { mutableFloatStateOf(0f) }
             CompositionLocalProvider(LocalGlassReduced provides !isVisualPage) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .onGloballyPositioned { pageTopRootY = it.boundsInRoot().top }
                     // 当前视觉页透明以透出下方共享 PlayerView；预览页透明以透出预览层；其余页黑底 + 占位
                     .background(if (hidesContent && !pipMode) Color.Transparent else Color.Black)
                     .background(pageScrimBrush)
@@ -3420,10 +3428,13 @@ fun FeedScreen(
                         Spacer(Modifier.height(h * 0.005f))
                         Row(
                             modifier = Modifier.onGloballyPositioned { coords ->
-                                // 只在翻页停稳时记录：滚动中 root 坐标含 Pager 位移，写进来会让静音按钮双重偏移
-                                if (isCurrentPage && !isPagerDragging) {
-                                    val r = coords.boundsInRoot()
-                                    if (audioRowAnchor != r) audioRowAnchor = r
+                                // 换算成页内相对坐标：翻页滚动时整页一起位移，该值保持不变，
+                                // 当前页落定后的最后一帧一定会写入正确值（旧实现用根坐标 + 拖拽门控会记录到中途位置）
+                                if (isCurrentPage) {
+                                    val localCenterY = coords.boundsInRoot().center.y - pageTopRootY
+                                    if (abs(localCenterY - audioRowCenterY) > 0.5f) {
+                                        audioRowCenterY = localCenterY
+                                    }
                                 }
                             },
                             verticalAlignment = Alignment.CenterVertically
@@ -3587,6 +3598,10 @@ fun FeedScreen(
                     // 与顶栏、右侧栏、文案共用同一横向基准：左顶点与文案左缘、
                     // 时间右缘与右侧按钮圆右缘分别对齐
                     horizontalPadding = sidePadding,
+                    onTrackEnd = { x ->
+                        // 只在当前页记录轨道末端；滚页中 x 不变，稳定后写一次即可
+                        if (isVisualPage && abs(x - trackEndX) > 0.5f) trackEndX = x
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .graphicsLayer { alpha = 1f - sheetFractionState.value }
@@ -3595,28 +3610,30 @@ fun FeedScreen(
                         .padding(bottom = h * 0.030f)
                 )
 
-                // 默认静音按钮（v0.35.0）：磨砂玻璃圆形按钮，固定在右侧——横向与音频行同高、
-                // 右缘与进度条末端对齐；zIndex 置于右侧栏之上并用不透明玻璃盖住重叠区域
-                // （避免与下方按钮 / 文案错层重叠看不清），点击解除静音后按钮消失。
+                // 默认静音按钮（v0.35.0；v0.35.1 位置修正）：不透明磨砂玻璃圆形按钮，圆心固定在
+                // 「音频行中线」与「进度条轨道末端」的交点（横向对齐音频栏、竖向对齐进度条末端），
+                // zIndex 置顶并用不透明玻璃盖住重叠区域（避免错层重叠看不清），点击解除静音后消失。
                 if (isCurrentPage && muted && !fineActive && !showSpeedMenu &&
-                    audioRowAnchor != Rect.Zero && rootRect != Rect.Zero
+                    audioRowCenterY > 0f && rootRect != Rect.Zero && trackEndX > 0f
                 ) {
                     val muteSize = (w * 0.118f).coerceIn(44.dp, 56.dp)
-                    val muteCenterY = with(density) {
-                        (audioRowAnchor.center.y - rootRect.top).toDp()
-                    }
+                    val muteCenterX = trackEndX - rootRect.left
+                    val muteCenterY = audioRowCenterY
                     LiquidGlassSurface(
                         shape = CircleShape,
                         opaque = true,
                         onClick = { controller.setMuted(false) },
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
+                            .align(Alignment.TopStart)
                             .zIndex(2.6f)
                             .graphicsLayer { alpha = 1f - sheetFractionState.value }
-                            .padding(
-                                top = (muteCenterY - muteSize / 2).coerceAtLeast(0.dp),
-                                end = sidePadding
-                            )
+                            .offset {
+                                val half = muteSize.toPx() / 2f
+                                IntOffset(
+                                    (muteCenterX - half).roundToInt(),
+                                    (muteCenterY - half).roundToInt()
+                                )
+                            }
                             .size(muteSize)
                     ) {
                         Icon(

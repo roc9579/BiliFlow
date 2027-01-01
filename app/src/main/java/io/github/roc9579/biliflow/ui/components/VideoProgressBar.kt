@@ -56,6 +56,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -126,6 +128,8 @@ fun VideoProgressBar(
     /** 进入 / 退出普通拖动（含精细模式）：供播放器开启 / 关闭 scrubbing mode 加速 seek */
     onScrubbingChange: (Boolean) -> Unit = {},
     horizontalPadding: Dp = 0.dp,
+    /** 轨道右端点在根坐标系中的 x（px）：供外层把静音玻璃按钮精确锚定在轨道末端 */
+    onTrackEnd: ((Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var dragging by remember { mutableStateOf(false) }
@@ -275,6 +279,9 @@ fun VideoProgressBar(
                         modifier = Modifier
                             .weight(1f)
                             .height(trackTouchHeight)
+                            .onGloballyPositioned { coords ->
+                                onTrackEnd?.invoke(coords.boundsInRoot().right)
+                            }
                             .pointerInput(Unit) {
                                 val widthPx = size.width.toFloat().coerceAtLeast(1f)
                                 val touchSlop = viewConfiguration.touchSlop
