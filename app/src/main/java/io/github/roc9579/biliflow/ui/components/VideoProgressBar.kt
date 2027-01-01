@@ -179,17 +179,13 @@ fun VideoProgressBar(
         var preJob: kotlinx.coroutines.Job? = null
         if (playing && frameLoader != null) {
             val loader = frameLoader
-            val heightPx = with(density) { 52.dp.roundToPx() }
             preJob = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                 // v0.35.2：播放稳定 1.2s 就先建 Retriever（首次 setDataSource 要探测 ~1-2s），
-                // 长按即可直接出帧；之前 4s 才建，冷启后马上长按会赶不上导致帧队列空白
+                // 长按即可直接出帧。
+                // v0.35.6：去掉 4s 后的后台 5 格预取——它在网络卡顿时会占住解码互斥锁，
+                // 反而挡成长按当刻的取帧；按需取帧（每格 ~50-100ms）已足够快
                 delay(1_200L)
                 loader.warmUp()
-                delay(2_800L)
-                val center = progressProvider?.invoke()?.positionMs ?: 0L
-                for (offset in longArrayOf(-2_000L, -1_000L, 0L, 1_000L, 2_000L)) {
-                    runCatching { loader.frameAt((center + offset).coerceAtLeast(0L), heightPx, exact = false) }
-                }
             }
         }
         onDispose {

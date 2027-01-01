@@ -9,12 +9,12 @@ package io.github.roc9579.biliflow.ui.components
  *   快速滑动放大（[MaxScale]）以便长距离移动时不用反复倒手。
  */
 object FineSeekSensitivity {
-    /** 基础灵敏度：整屏宽滑动对应约 2s（v0.35.3 的 1.5s 略作提高）。 */
-    const val BaseWindowMs: Float = 2_000f
+    /** 基础灵敏度：整屏宽滑动对应约 2.6s（v0.35.3 1.5s → v0.35.5 2.0s → v0.35.6 2.6s，阻尼进一步降低）。 */
+    const val BaseWindowMs: Float = 2_600f
     /** 慢速微调倍率（≤ [SlowVelocityPxPerSec]）。 */
     const val MinScale: Float = 0.85f
     /** 快速滑动倍率（≥ [FastVelocityPxPerSec]）。 */
-    const val MaxScale: Float = 2.0f
+    const val MaxScale: Float = 1.9f
     const val SlowVelocityPxPerSec: Float = 250f
     const val FastVelocityPxPerSec: Float = 2_000f
 

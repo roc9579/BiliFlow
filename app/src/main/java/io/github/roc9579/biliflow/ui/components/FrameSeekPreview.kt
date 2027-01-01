@@ -84,10 +84,12 @@ fun FrameSeekPreview(
         // 缩略图条：加载中心前后各 halfCells 格（1 秒/格），命中缓存直接显示
         LaunchedEffect(loader, gridMs, safeDuration, halfCells) {
             if (loader == null) return@LaunchedEffect
-            // 中心格优先加载（解码最慢，先出当前帧再补两侧）
+            // 中心格优先加载（解码最慢，先出当前帧再补两侧）。
+            // v0.35.6：多加载左右各 1 格——当前时间落在整秒之间时胶片整体偏移，边缘会露出第 halfCells+1 格的部分画面
+            val loadHalf = halfCells + 1
             val order = buildList {
                 add(0)
-                for (k in 1..halfCells) { add(-k); add(k) }
+                for (k in 1..loadHalf) { add(-k); add(k) }
             }
             // Retriever 冷启动 / 网络抖动失败时最多重试 3 轮（间隔 900ms）
             for (attempt in 0 until 3) {
@@ -136,7 +138,9 @@ fun FrameSeekPreview(
                     val ch = size.height
                     val cellW = size.width / cellCount
                     val cellRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
-                    for (i in -halfCells..halfCells) {
+                    // v0.35.6：绘制范围左右各多 1 格——当前时间不在整秒时胶片按小数偏移，
+                    // 只画 halfCells 圈会让右侧（和左侧）边缘缺一格，铺不满整行
+                    for (i in -(halfCells + 1)..(halfCells + 1)) {
                         val t = (gridMs + i * StripStepMs).coerceIn(0L, safeDuration)
                         val bmp = thumbs[t] ?: continue
                         // 格中心相对当前时间的偏移：当前时间始终在条中央
