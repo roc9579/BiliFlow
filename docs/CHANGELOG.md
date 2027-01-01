@@ -1,6 +1,6 @@
 # 版本线
 
-> 交互手势与播放架构底线以 [UX_SPEC.md](UX_SPEC.md) 为准。
+> 交互手势与播放架构底线以 [UX_SPEC.md](UX_SPEC.md) 为准；优化路线（主线 / 支线、下一步、长线）见 [ROADMAP.md](ROADMAP.md)。
 
 ## 当前版本
 

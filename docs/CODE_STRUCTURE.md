@@ -47,7 +47,7 @@ app/src/main/java/io/github/roc9579/biliflow/
 
 ## 开发流程
 
-1. **需求与方案**：交互以 `docs/UX_SPEC.md` 手势表为准；架构底线变更同步到 UX_SPEC §2。
+1. **需求与方案**：交互以 `docs/UX_SPEC.md` 手势表为准，动手前复述需求并与用户确认；工作归属看 `docs/ROADMAP.md` 主线 / 支线；架构底线变更同步到 UX_SPEC §2。
 2. **实现**：按「数据层 → 播放器 → UI → 动效 / 视觉」分层改动，优先复用既有抽象与约定。
 3. **验证**：
    - `./gradlew assembleDebug testDebugUnitTest --offline` 确认编译与单测通过；

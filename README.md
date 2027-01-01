@@ -2,74 +2,36 @@
 
 Android 第三方哔哩哔哩客户端，像刷抖音一样刷 B 站。
 
-*用 kotlin + jetpack compose 编写*
-
-> **交互与播放硬约束以 [docs/UX_SPEC.md](docs/UX_SPEC.md) 为准，README 不再是规格来源。**
+*Kotlin + Jetpack Compose + Media3*
 
 **非官方声明**：BiliFlow 是独立的非官方项目，与哔哩哔哩及其运营方无任何关联、授权或背书，不使用官方 Logo 与品牌视觉素材。内容版权归对应权利方所有，使用者需自行评估并承担第三方客户端的平台条款与账号风险。本项目以 [GPL-3.0](LICENSE) 开源。
 
-## 核心特色
+## 特色
 
-- **整页沉浸滑动**：沿用官方推荐 / 关注 / 热门顺序，上下滑整页切换、左右整页切来源，视频与每页 UI 一起滑走，顶栏与系统级覆盖层留在屏幕层；返回层级遵循「从哪里来就回哪里去」。
-- **来源全页常驻 + 角色互换播放器**：中高端 `PlayerController` 持有 5 个固定 `ExoPlayer` 槽位（主播放 / 预览下一张卡片 / 保留上一张主卡片 / **2 个来源待命槽位**），每个槽位绑定一个常驻 `PlayerView`；启动时把推荐 / 关注 / 热门另外两张来源卡片的当前视频预解码到首帧并静音暂停，配合 `PageCardSnapshot` 恢复的文案与右侧栏，横拖或点胶囊时滑入的就是「视频 + 文案 + 右侧栏都已加载好的整页」，切源前 1–3ms 直接**角色互换**升级为主播放（不重载、不重建视图、进度连续）；上下滑、翻回同样角色互换；`playUrl` 按 `bvid_cid_qn` 缓存、启动时并行预取并预热磁盘缓存，按设备内存分级限制路数（低端仅主槽位 + 最多 1 路预载、滑动中释放），首帧占位始终以 `onRenderedFirstFrame` 撤场。
-- **纯 Kotlin 手势状态机**：单击 / 双击 / 拖动 / 长按的消歧与状态迁移全部在 `GestureStateMachine` 中完成并带单元测试；双击中央 2/4 打开底部面板的评论页签且绝不触发单击暂停，250ms 双击窗口，左 / 右 1/4 快退快进，长按两侧倍速、中间呼出功能面板。
-- **公开接口 + 离线兜底**：只调用 B 站 Web 端公开接口（WBI 签名、buvid 指纹、Cookie 加密存储），不破解会员清晰度；接口不可用或风控拦截时自动降级到内置 MDN CC0 示例视频，交互链路始终可用。
+- **整页沉浸滑动**：推荐 / 关注 / 热门沿用官方顺序，上下滑整页切视频、左右整页切来源，返回层级「从哪里来就回哪里去」。
+- **零重载切换**：5 个固定播放器槽位 + 角色互换——切源 / 翻页 / 翻回直接把已解码的槽位升级为主播放，不重载、不重建、进度连续；按设备内存分级限制预载路数。
+- **抖音式手势**：单击暂停、双击评论（左右 1/4 快进快退）、长按倍速 / 功能面板、捏合缩放、长按进度条帧级调节；手势状态机纯 Kotlin 带单测。
+- **公开接口 + 离线兜底**：只调 B 站 Web 公开接口，不破解会员清晰度；接口异常自动降级内置示例视频。
 
-## 安装
+## 安装与构建
 
-### 下载在线构建产物（推荐）
-
-从 [GitHub Releases](https://github.com/roc9579/BiliFlow/releases) 下载最新 `BiliFlow-v0.28.0.apk` 安装到 Android 8.0+ 设备即可（CI 使用仓库 Secrets 正式密钥签名，可覆盖安装后续版本）。
-
-### 本地构建
-
-```bash
-./gradlew assembleDebug
-./gradlew testDebugUnitTest --offline
-```
-
-Windows 下使用 `.\gradlew.bat assembleDebug testDebugUnitTest --offline`；需要 JDK 17 与 Android SDK Platform 36。调试包输出在 `app/build/outputs/apk/debug/app-debug.apk`，可用 `adb install -r` 安装。
-
-### 发布签名 Secrets（4 个名称）
-
-在仓库 **Settings → Secrets and variables → Actions** 配置以下机密后，工作流会使用你的正式密钥签名；未配置时回退一次性 CI 密钥：
-
-- `BILIFLOW_KEYSTORE_BASE64`
-- `BILIFLOW_KEYSTORE_PASSWORD`
-- `BILIFLOW_KEY_ALIAS`
-- `BILIFLOW_KEY_PASSWORD`
-
-完整的 `keytool` / PowerShell 生成与导出步骤见 [docs/RELEASE.md](docs/RELEASE.md)。
-
-## 技术栈
-
-| 层次 | 选型 |
-| --- | --- |
-| 语言 | Kotlin 2.x、Gradle Kotlin DSL、KSP、Android Gradle Plugin |
-| UI | Jetpack Compose（BOM 2025.12.01）、Material 3、`VerticalPager`、Canvas 自绘、AGSL `RenderEffect` 玻璃折射 |
-| 播放 | Media3 ExoPlayer 1.11.1（中高端 5 槽位角色互换：主 / 预览 / 保留 / 2 来源待命 + 分级预载池，低端仅主槽位）、`MediaSessionService`（角色互换后改绑会话）、共享 `SimpleCache`（LRU 256MB） |
-| 网络 | OkHttp 4.12.0、org.json；WBI 签名、buvid 设备指纹、统一请求头与错误码翻译 |
-| 图片 | Coil 3.1.0（封面 / 头像按显示尺寸降采样请求） |
-| DI | Koin 4.1.1（`di/AppModule.kt`） |
-| 存储 | SharedPreferences（偏好 / 搜索历史 / 续播进度）、Android Keystore AES-256/GCM（凭据加密）、Room 2.8.5 |
-
-## 版本
-
-最新发布版本 **v0.28.0**（`versionCode 45`，源码已到 **v0.31.2 / versionCode 50**，未发版）：v0.31.2 修复快速惯性滑动跨半页时的上一条视频残帧（fling 跨半页即推进播放目标）、竖滑时撤下切源残留底图、首帧占位图缓存加上限（修复反复切源后 GC 卡顿递增）；v0.31.1 回退 SurfaceView 至 TextureView 修复快速滑动 / 切源卡帧、UI 与视频分离及状态栏图标异常；v0.31.0 完成 R8（APK 20.2MB → 5.4MB）+ Baseline Profile、首帧占位全覆盖、ExoPlayer 后台构造、帧率匹配等优化；v0.30.0 为帧预算治理（凭据 Keystore 解密内存缓存、组合期零动画读取、进度条绘制阶段逐帧驱动等），OnePlus 8 实测上下滑 janky 13.05% → 2.00%。v0.27–v0.29 起播放器升级为固定槽位角色互换（主 / 预览 / 保留 / 2 来源待命）：切源、翻页、翻回零重载。完整版本线见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+- 下载：[GitHub Releases](https://github.com/roc9579/BiliFlow/releases)（CI 正式密钥签名，可覆盖安装）。
+- 本地构建：`./gradlew assembleDebug testDebugUnitTest --offline`（JDK 17 + Android SDK 36），产物在 `app/build/outputs/apk/`，`adb install -r` 安装。
+- 发版与签名：见 [docs/RELEASE.md](docs/RELEASE.md)。
 
 ## 文档
 
-- [docs/UX_SPEC.md](docs/UX_SPEC.md)：手势规范与播放架构底线（规格来源）
-- [docs/FEATURES.md](docs/FEATURES.md)：功能清单
-- [docs/RELEASE.md](docs/RELEASE.md)：GitHub Actions、签名 Secrets 与发版流程
-- [docs/CHANGELOG.md](docs/CHANGELOG.md)：全量版本线
-- [docs/CODE_STRUCTURE.md](docs/CODE_STRUCTURE.md)：代码结构、开发流程与真机观测命令
+| 文档 | 内容 |
+| --- | --- |
+| [docs/UX_SPEC.md](docs/UX_SPEC.md) | 手势规范、播放架构底线、Agent 工作流与测试验收约束（**规格来源**） |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 优化路线：主线 / 支线、下一步与长线计划 |
+| [docs/FEATURES.md](docs/FEATURES.md) | 功能清单 |
+| [docs/CODE_STRUCTURE.md](docs/CODE_STRUCTURE.md) | 代码结构、开发流程与真机观测命令 |
+| [docs/RELEASE.md](docs/RELEASE.md) | 签名、CI 与发版流程 |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | 全量版本线 |
 
-## 致谢与许可
+## 致谢
 
-- **GNU GPL v3.0**：以 [LICENSE](LICENSE) 开源，依赖与衍生作品需遵守对应许可。
-- **bilibili-API-collect**：公开 Web 接口字段与参数参考（WBI 签名、历史游标、稍后再看、评论与互动写操作等）。
-- **Nyan Cat**：倍速进度条使用经典 6 帧 34×21 像素精灵（`app/src/main/res/drawable-nodpi/nyan_frame_1..6.png`），原画版权归原作者所有，仅作彩蛋展示。
-- **MDN / CC0 示例视频**：`app/src/main/res/raw/` 内置公共领域示例视频用于离线兜底。
-- **Apple Human Interface Guidelines / WWDC 流体交互**：弹簧物理、手势驱动转场、惯性投射与模态层级的参考来源。
-- **开源库**：AndroidX / Jetpack Compose & Material 3、Media3 ExoPlayer、OkHttp、Coil、Koin、Room、ZXing、Lottie、Haze、JUnit 及 Gradle / Kotlin 工具链，感谢各自维护者与贡献者。
+- [GPL-3.0](LICENSE) 开源；接口字段参考 [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)。
+- 倍速进度条 Nyan Cat 像素精灵版权归原画作者所有，仅作彩蛋；`res/raw/` 内置 MDN CC0 示例视频用于离线兜底。
+- 动效参考 Apple HIG / WWDC 流体交互与抖音；依赖感谢 AndroidX / Compose、Media3、OkHttp、Coil、Koin、Room、ZXing 等开源库维护者。
