@@ -150,6 +150,7 @@ import io.github.roc9579.biliflow.player.PreloadRequest
 import io.github.roc9579.biliflow.player.SlotVideoStage
 import io.github.roc9579.biliflow.player.VideoPlayer
 import io.github.roc9579.biliflow.ui.components.AppIcons
+import io.github.roc9579.biliflow.ui.components.FineSeekSensitivity
 import io.github.roc9579.biliflow.ui.components.FrameThumbnailLoader
 import io.github.roc9579.biliflow.ui.components.DanmakuLayer
 import io.github.roc9579.biliflow.ui.components.LiquidGlassSurface
@@ -3685,23 +3686,32 @@ fun FeedScreen(
                                     var dragging = false
                                     var lastX = down.position.x
                                     var finished = false
+                                    // v0.35.5：拖动速度（px/s，EMA 平滑）驱动灵敏度自适应
+                                    var dragVelocity = 0f
+                                    var lastMoveAt = down.uptimeMillis
                                     while (!finished) {
                                         val event = awaitPointerEvent()
                                         val change = event.changes.firstOrNull { it.id == down.id }
                                         if (change == null) { finished = true; continue }
                                         val x = change.position.x
+                                        val dx = x - lastX
+                                        // 停顿超过 140ms 重新起算速度，避免旧速度残留导致「慢滑却跳很多」
+                                        val dtMs = (change.uptimeMillis - lastMoveAt).coerceAtLeast(1L)
+                                        val instV = dx / (dtMs / 1000f)
+                                        dragVelocity = if (dtMs > 140L) instV else dragVelocity + (instV - dragVelocity) * 0.35f
+                                        lastMoveAt = change.uptimeMillis
                                         if (!dragging && abs(x - down.position.x) > touchSlop) {
                                             dragging = true
                                         }
                                         if (dragging) {
-                                            val dx = x - lastX
                                             if (dx != 0f) {
-                                                // 手感与帧队列一致：向左滑前进、向右滑回退。
-                                                // v0.35.2：按时间域换算（整屏宽 ≈ FINE_SEEK_WINDOW_MS 毫秒），
-                                                // 不再按总时长百分比——长视频不会「滑一点就跳一大段」。
+                                                // 手感与帧队列一致：向左滑前进、向右滑回退；
+                                                // 时间域换算（整屏宽 ≈ 2s 基准）且随力度动态缩放
                                                 val dur = controller.progress.value.durationMs
                                                 if (dur > 0L) {
-                                                    val delta = dx / widthPx * (FINE_SEEK_WINDOW_MS / dur)
+                                                    val delta = FineSeekSensitivity.fractionDelta(
+                                                        dx, widthPx, dur, abs(dragVelocity)
+                                                    )
                                                     dragFineSeek((fineFraction - delta).coerceIn(0f, 1f))
                                                 }
                                             }
@@ -4569,12 +4579,6 @@ private const val TAG_PERF = "BiliFlowPlayback"
 /** 倍速档位文字：去掉尾部的 0 与小数点（1f → "1"，0.75f → "0.75"，1.25f → "1.25"）。 */
 private fun formatSpeed(speed: Float): String =
     "%.2f".format(speed).trimEnd('0').trimEnd('.').ifEmpty { "1" }
-
-/**
- * 长按精细调节灵敏度（v0.35.2）：横向滑过整屏宽度对应的**时间**（毫秒），与视频总时长无关。
- * 1500ms/整屏 ≈ 30fps 视频每帧约 6dp 手指位移，逐帧微调好控，长视频也不会滑一点就跳几秒。
- */
-private const val FINE_SEEK_WINDOW_MS = 1500f
 
 
 

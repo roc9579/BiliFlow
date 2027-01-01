@@ -303,19 +303,12 @@ fun VideoProgressBar(
                                     // mode：0 待定（短按 = 点击跳转 / 长按 = 精细调节），1 普通拖动，2 精细调节
                                     var mode = 0
                                     var fineAnchor = 0f
+                                    var fineFrac = 0f
                                     var lastX = downX
                                     var finished = false
-                                    // v0.35.2 时间域灵敏度：手指横向位移按「整屏宽 = FineSeekWindowMs」换算，
-                                    // 与视频总时长无关；向左滑前进、向右滑回退（手指拖动方向 = 胶片移动方向）
-                                    fun fineFractionAt(totalDx: Float): Float {
-                                        val dur = durationNow()
-                                        val delta = if (dur > 0L) {
-                                            totalDx / widthPx * (FineSeekWindowMs / dur)
-                                        } else {
-                                            totalDx / widthPx * 0.02f
-                                        }
-                                        return (fineAnchor - delta).coerceIn(0f, 1f)
-                                    }
+                                    // v0.35.5 力度自适应：按拖动速度平滑后的速度（px/s）动态缩放灵敏度
+                                    var dragVelocity = 0f
+                                    var lastMoveAt = downAt
                                     while (!finished) {
                                         // 手指静止时不会有指针事件：待定阶段用超时等待长按窗口
                                         val event = if (mode == 0) {
@@ -333,6 +326,9 @@ fun VideoProgressBar(
                                             fineAnchor = if (dur > 0L) {
                                                 (cur.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
                                             } else 0f
+                                            fineFrac = fineAnchor
+                                            dragVelocity = 0f
+                                            lastMoveAt = SystemClock.uptimeMillis()
                                             latestOnFineActivate(fineAnchor)
                                             continue
                                         }
@@ -341,7 +337,13 @@ fun VideoProgressBar(
                                             finished = true
                                             continue
                                         }
+                                        val prevX = lastX
                                         lastX = change.position.x
+                                        // 拖动速度估算（EMA 平滑）：停顿超过 140ms 重新起算，避免旧速度残留
+                                        val dtMs = (change.uptimeMillis - lastMoveAt).coerceAtLeast(1L)
+                                        val instV = (lastX - prevX) / (dtMs / 1000f)
+                                        dragVelocity = if (dtMs > 140L) instV else dragVelocity + (instV - dragVelocity) * 0.35f
+                                        lastMoveAt = change.uptimeMillis
                                         if (mode == 0 && abs(lastX - downX) > touchSlop) {
                                             // 先移动超过触摸阈值：按普通拖动处理，不再触发长按精细调节
                                             mode = 1
@@ -350,8 +352,17 @@ fun VideoProgressBar(
                                             latestOnScrubbingChange(true)
                                         }
                                         if (mode == 2) {
-                                            // 与帧队列的胶片手感一致：向左滑前进、向右滑回退（手指拖动方向=胶片移动方向）
-                                            latestOnFineDrag(fineFractionAt(lastX - downX))
+                                            // 与帧队列的胶片手感一致：向左滑前进、向右滑回退（手指拖动方向=胶片移动方向）；
+                                            // 灵敏度随力度（速度）动态缩放，时间域换算与总时长无关
+                                            val dur = durationNow()
+                                            val moveDx = lastX - prevX
+                                            if (dur > 0L && moveDx != 0f) {
+                                                val delta = FineSeekSensitivity.fractionDelta(
+                                                    moveDx, widthPx, dur, abs(dragVelocity)
+                                                )
+                                                fineFrac = (fineFrac - delta).coerceIn(0f, 1f)
+                                            }
+                                            latestOnFineDrag(fineFrac)
                                             change.consume()
                                         } else if (mode == 1) {
                                             dragFraction = fractionAt(lastX)
@@ -369,7 +380,7 @@ fun VideoProgressBar(
                                                 }
                                                 2 -> {
                                                     // 松手：落到当前帧但保持精细模式（帧队列保留，等待后续左右滑动 / 点空白退出）
-                                                    latestOnFineRelease(fineFractionAt(lastX - downX))
+                                                    latestOnFineRelease(fineFrac)
                                                 }
                                                 else -> {
                                                     // 快速点击：保持原行为，跳转到点击位置
@@ -675,7 +686,6 @@ private fun NyanCatSprite(frames: List<ImageBitmap>, modifier: Modifier = Modifi
 }
 
 /** 长按精细调节的灵敏度：整条轨道对应总时长的 8%（约每像素 1 帧）。 */
-private const val FineSeekWindowMs = 1500f
 
 /** 帧号（从 0 开始）：按视频帧率把毫秒换算为帧索引。 */
 internal fun frameIndex(ms: Long, fps: Int): Int {
