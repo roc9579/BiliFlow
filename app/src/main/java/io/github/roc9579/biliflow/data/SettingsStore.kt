@@ -70,15 +70,6 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_WIFI_ONLY_PRELOAD, false)
         set(value) { prefs.edit().putBoolean(KEY_WIFI_ONLY_PRELOAD, value).apply(); bump() }
 
-    /**
-     * 预载强度档位覆盖（真机对比 / 排障用）：0 自动（按设备内存分级）/ 1 低端 / 2 中端 / 3 高端。
-     * 默认自动；PlayerController 在构造时读取一次，修改后需重启应用生效。
-     * 真机复现低端机行为：`adb shell run-as io.github.roc9579.biliflow` 改写 shared_prefs 或调试时置 1。
-     */
-    var preloadTierOverride: Int
-        get() = prefs.getInt(KEY_PRELOAD_TIER_OVERRIDE, 0)
-        set(value) { prefs.edit().putInt(KEY_PRELOAD_TIER_OVERRIDE, value.coerceIn(0, 3)).apply(); bump() }
-
     /** 默认启动来源：RECOMMEND / TRENDING / FOLLOWING。 */
     var defaultSource: String
         get() = prefs.getString(KEY_DEFAULT_SOURCE, "RECOMMEND") ?: "RECOMMEND"
@@ -170,7 +161,6 @@ class SettingsStore(context: Context) {
         const val KEY_SEARCH_HISTORY = "search_history"
         const val KEY_PRELOAD = "preload_enabled"
         const val KEY_WIFI_ONLY_PRELOAD = "wifi_only_preload"
-        const val KEY_PRELOAD_TIER_OVERRIDE = "preload_tier_override"
         const val KEY_DEFAULT_SOURCE = "default_source"
         const val KEY_REMEMBER_SPEED = "remember_speed"
         const val KEY_LAST_SPEED = "last_speed"

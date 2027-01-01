@@ -142,7 +142,6 @@ import io.github.roc9579.biliflow.data.model.PlayStreams
 import io.github.roc9579.biliflow.data.model.QualityOption
 import io.github.roc9579.biliflow.data.model.SeasonEpisode
 import io.github.roc9579.biliflow.data.model.VideoItem
-import io.github.roc9579.biliflow.player.DeviceTier
 import io.github.roc9579.biliflow.player.PlaybackProgress
 import io.github.roc9579.biliflow.player.PlaybackState
 import io.github.roc9579.biliflow.player.PlayerController
@@ -453,7 +452,7 @@ fun FeedScreen(
 
     /**
      * 把封面按与 VideoPlaceholder 完全一致的降采样尺寸请求进 Coil 内存缓存，切页 / 切来源时即时可见。
-     * 低端机只预取当前页前后 2 张（[PlaybackTuning.prefetchCoverLimit]），避免多张大 Bitmap 同时占内存。
+     * 预取当前页前后若干张（[PlaybackTuning.prefetchCoverLimit] = 3），避免多张大 Bitmap 同时占内存。
      */
     fun prefetchCovers(videos: List<VideoItem>) {
         val loader = SingletonImageLoader.get(context)
@@ -524,7 +523,7 @@ fun FeedScreen(
      * M-3：槽位画面为 SurfaceView，走 PixelCopy 后台读回（回调线程固定 [pixelCopyHandler]），
      * 主线程只做非阻塞发起；TextureView 分支保留（PiP 场景 / 未来回退用）。
      * - 读回与亮度检测全部放到 [Dispatchers.Default] 后台线程，主线程不再同步阻塞；
-     * - 按设备分级下采样（统一 1/4 分辨率），绝不抓全分辨率；
+     * - 统一 1/4 下采样，绝不抓全分辨率；
      * - 抓帧耗时 / 分辨率 / 成败写入 logcat（tag `BiliFlowPlayback`），用于真机前后对比。
      * 恢复操作：SurfaceView 不可用、未就绪或抓帧异常只返回 null，由降采样封面占位兜底，
      * 不影响播放，也绝不重建 Player 或 PlayerView。
@@ -600,7 +599,7 @@ fun FeedScreen(
             TAG_PERF,
             "captureFrame ok=${frame != null} kind=${surface.javaClass.simpleName} " +
                 "size=${frameWidth}x${frameHeight} costMs=${android.os.SystemClock.uptimeMillis() - start} " +
-                "tier=${tuning.tier.label} thread=Default"
+                "thread=Default"
         )
         return frame
     }
@@ -631,7 +630,7 @@ fun FeedScreen(
         }
     }
 
-    /** 记住某条视频最近一帧画面，作为再次滑回时的占位帧（上限按设备分级，低端最多 4 条）。 */
+    /** 记住某条视频最近一帧画面，作为再次滑回时的占位帧（上限 [PlaybackTuning.maxFreezeFrames] = 6 条）。 */
     fun storeLastFrame(videoId: String, frame: ImageBitmap?) {
         if (frame == null) return
         lastFrames.remove(videoId)
@@ -1150,7 +1149,7 @@ fun FeedScreen(
                                 "frames=$slotFrames players=${controller.activePlayerCount()}"
                         )
                         controller.pauseMainForSwitch(keepVideoId = targetVideo.id)
-                        // 回退路径：目标尚未就绪（待命槽位 URL 过期被拒 / 冷启动 / 低端机 / 首次进入该来源）。
+                        // 回退路径：目标尚未就绪（待命槽位 URL 过期被拒 / 冷启动 / 首次进入该来源）。
                         // v0.29 修复 2-3s 慢路径：previewStreams 会因「槽位已持有该视频」跳过死待命槽位，
                         // 导致整个切换掉进主槽位全量重载。现在解析新流后先尝试在原待命槽位原地重载，
                         // READY + 首帧一出立即互换——主画面全程保持不动；失败才交给预览槽位接管。
@@ -1744,7 +1743,7 @@ fun FeedScreen(
                     TAG_PERF,
                     "swapPromote video=${base.id} key=$playbackKey first=${controller.firstFrameRendered.value} " +
                         "pos=${controller.player.currentPosition} slot=${controller.currentMainSlot} " +
-                        "players=${controller.activePlayerCount()} tier=${controller.tuning.tier.label}"
+                        "players=${controller.activePlayerCount()}"
                 )
                 return@LaunchedEffect
             }
@@ -1770,7 +1769,7 @@ fun FeedScreen(
             )
             return@LaunchedEffect
         }
-        // 回退路径：预览槽位无法接管（低端机未启用预览 / 预览出错 / 异步解析超时）时，
+        // 回退路径：预览槽位无法接管（预览出错 / 异步解析超时）时，
         // 由主槽位按原有方式重新加载；若预览槽位仍承载同一条，主层从预览当前进度续上
         val fromPreview = partCid == 0L && controller.previewVideoId == base.id
         if (fromPreview && !controller.previewFirstFrameRendered.value) {
@@ -1883,9 +1882,7 @@ fun FeedScreen(
     LaunchedEffect(previewVideo?.id) { previewRetryCount = 0 }
     LaunchedEffect(previewPage, previewVideo?.id, feedItems.size, pipMode, mainSlot, currentVideo?.id, previewErrorTick) {
         val pv = previewVideo
-        if (pv == null || pipMode || pv.localResId != null || pv.bvid.isEmpty() ||
-            controller.tuning.tier == DeviceTier.LOW
-        ) {
+        if (pv == null || pipMode || pv.localResId != null || pv.bvid.isEmpty()) {
             controller.stopPreview()
             return@LaunchedEffect
         }
@@ -2153,7 +2150,7 @@ fun FeedScreen(
         }
     }
 
-    // 预加载：提前解析后面两条视频的地址，并按设备分级写入媒体预载池（低端最多 1 路、高端 2 路）。
+    // 预加载：提前解析后面两条视频的地址，写入媒体预载池（统一 1 路）。
     // 真正启动由 PlayerController 门控：滑动 / fling 中暂停，主播放器缓冲达标且空闲后才开始；
     // 同时提前把后面几条的降采样封面加载进内存，切页时封面占位即时可见
     LaunchedEffect(currentPage, feedItems, settings.revision, activeRepository) {
@@ -2165,11 +2162,9 @@ fun FeedScreen(
             controller.cancelPreload()
             return@LaunchedEffect
         }
-        // 预览层（MID / HIGH）已经用第二路播放器实时解码「下一页」并写入同一磁盘缓存，
+        // 预览槽位已用第二路播放器实时解码「下一页」并写入同一磁盘缓存，
         // 预载池只需预载后面第 2 条，避免两路重复解码同一视频
-        val previewOwnsNext = controller.tuning.tier != DeviceTier.LOW
         val nextItems = listOfNotNull(
-            if (!previewOwnsNext) feedItems.getOrNull(currentPage + 1) else null,
             feedItems.getOrNull(currentPage + 2)
         ).filter { it.localResId == null && it.bvid.isNotEmpty() && it.id != currentVideo?.id }
         if (nextItems.isEmpty()) {
@@ -2191,7 +2186,7 @@ fun FeedScreen(
                 author = "@${next.author}"
             )
         }
-        // 登记预载请求（只记录意图）：由 PlayerController 按设备分级上限与缓冲门控决定实际启动路数
+        // 登记预载请求（只记录意图）：由 PlayerController 按预载上限与缓冲门控决定实际启动路数
         controller.preloadVideos(requests)
 
         // P1-6 首帧占位全覆盖：page+1、page+2 后台抓 360px 级首帧（全局单飞、2.6s 超时），
@@ -2209,7 +2204,7 @@ fun FeedScreen(
         }
     }
 
-    // 预取当前页前后几条视频的降采样封面到 Coil 内存缓存（低端按 prefetchCoverLimit 截断）：
+    // 预取当前页前后几条视频的降采样封面到 Coil 内存缓存（按 prefetchCoverLimit 截断）：
     // 滑动时相邻页直接显示已就绪的封面 / 冻结帧，不等待网络、不露黑底
     LaunchedEffect(currentPage, feedItems) {
         prefetchCovers(
@@ -2236,7 +2231,7 @@ fun FeedScreen(
         // 同时读取 StateFlow 源值：避免 collected 值与 playbackVideoId 更新不同步时误判「首帧已出」提前撤占位
         if (firstFrameReady && controller.firstFrameRendered.value && playbackVideoId == currentVideo?.id) {
             sourceSwitchPlaceholder = false
-            Log.d(TAG_PERF, "placeholderWithdraw video=${currentVideo?.id} tier=${controller.tuning.tier.label}")
+            Log.d(TAG_PERF, "placeholderWithdraw video=${currentVideo?.id}")
             // 首帧级占位库：当前视频还没有首帧图时，抓一张当前画面存起来（供回看 / 切源 / 横拖卡片复用）
             val current = currentVideo
             if (current != null && !firstFrames.containsKey(current.id)) {
@@ -2309,7 +2304,7 @@ fun FeedScreen(
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.isScrollInProgress }.collect { scrolling ->
             isPagerDragging = scrolling
-            // 滑动 / fling 期间暂停预载（低端直接释放预载 Player，活跃 ExoPlayer 恒为 1），
+            // 滑动 / fling 期间暂停预载，
             // 停稳且主播放器缓冲达标后才重新启动预载（门控在 PlayerController 内）
             controller.onFeedScrolling(scrolling)
             // 切源残留的旧页冻结底图只跟随横向轨道（translationX=sourceDragPx），不跟随竖向轨道：
@@ -2704,7 +2699,7 @@ fun FeedScreen(
         }
 
         // 步骤2 + 步骤6：固定物理槽位各自绑定一个常驻 PlayerView（切页 / 切源不重建视图、不重绑 Surface）。
-        // 中高端 5 个槽位 = 主播放 + 预览 + 保留 + 2 个来源待命；来源待命槽位常驻渲染其它两张
+        // 统一 5 个槽位 = 主播放 + 预览 + 保留 + 2 个来源待命；来源待命槽位常驻渲染其它两张
         // 来源卡片的真实视频首帧，横拖 / 切源时随轨道 1:1 滑入，不再用静态封面或冻结帧凑数。
         if (!pipMode) {
             // M-3 落地：视频画面由原生舞台承载（SurfaceView 直通合成，在 Compose 内容之下），

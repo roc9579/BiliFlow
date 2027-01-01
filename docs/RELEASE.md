@@ -58,7 +58,7 @@ sdk.dir=/path/to/Android/Sdk
 # 调试包
 ./gradlew assembleDebug
 
-# 本地单元测试（手势状态机、设备分级策略、Cookie 解析、WBI 签名等纯逻辑）
+# 本地单元测试（手势状态机、统一播放策略、Cookie 解析、WBI 签名等纯逻辑）
 ./gradlew testDebugUnitTest
 
 # 安装到已连接的设备

@@ -18,8 +18,8 @@ app/src/main/java/io/github/roc9579/biliflow/
 │   └── remote/                  # BiliApiClient / BiliEndpoints / WbiSigner / BuvidProvider /
 │                                # CredentialStore / AccountSession / QrLoginClient / DanmakuXmlParser
 ├── player/
-│   ├── PlayerController.kt      # 固定槽位 ExoPlayer（中高端 5 个：主 / 预览 / 保留 / 2 来源待命，角色互换零重载）、共享磁盘缓存与预热、分级预载池与门控
-│   ├── PlaybackTuning.kt        # 设备内存分级与降载策略（纯数据 + 纯函数）
+│   ├── PlayerController.kt      # 固定槽位 ExoPlayer（5 个：主 / 预览 / 保留 / 2 来源待命，角色互换零重载）、共享磁盘缓存与预热、预载池与门控
+│   ├── PlaybackTuning.kt        # 统一播放策略（槽位 / 缓冲 / 抓帧 / 封面尺寸，所有受支持机型同一套参数）
 │   ├── PlaybackState.kt         # 播放状态机
 │   ├── PlaybackService.kt       # MediaSessionService 前台媒体会话（角色互换后改绑新主播放器）
 │   ├── VideoPlayer.kt           # 常驻 PlayerView / TextureView
@@ -39,10 +39,10 @@ app/src/main/java/io/github/roc9579/biliflow/
 
 ## 分层约定
 
-- UI 只依赖 `FeedRepository` 抽象与 `PlayerController` / `FeedViewModel`；播放状态与事件归属集中在 Activity 作用域 `FeedViewModel`，中高端 5 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留 / 2 个来源待命，低端仅 3 个）由 App 级单例 `PlayerController` 持有，切页 / 切源优先角色互换（零重载），`PlaybackService` 媒体会话随主槽位改绑；运行期不新建 / 不重建 Player 与 PlayerView。
+- UI 只依赖 `FeedRepository` 抽象与 `PlayerController` / `FeedViewModel`；播放状态与事件归属集中在 Activity 作用域 `FeedViewModel`，5 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留 / 2 个来源待命）由 App 级单例 `PlayerController` 持有，切页 / 切源优先角色互换（零重载），`PlaybackService` 媒体会话随主槽位改绑；运行期不新建 / 不重建 Player 与 PlayerView。
 - 所有认证、签名与请求头细节集中在 `data/remote/`；新增公开接口登记在 `BiliEndpoints.kt`，新增偏好登记在 `SettingsStore.kt`。
 - 动效曲线统一在 `IosMotion`（弹簧物理 + iOS 缓动），配色统一在 `BiliFlowTokens`。
-- 手势阈值与状态迁移在纯 Kotlin 的 `GestureStateMachine`（不依赖 Compose，带单元测试）；设备分级与降载策略在 `PlaybackTuning.kt`（纯函数，带单元测试）。
+- 手势阈值与状态迁移在纯 Kotlin 的 `GestureStateMachine`（不依赖 Compose，带单元测试）；统一播放策略在 `PlaybackTuning.kt`（纯数据 + 单测，不随设备档位变化）。
 - 播放观测日志统一使用 tag `BiliFlowPlayback`：活跃 Player 数、预载 START / PAUSE / RELEASE、抓帧耗时、切页到首帧耗时。
 
 ## 开发流程
@@ -68,6 +68,5 @@ adb logcat -s BiliFlowPerf
 adb shell dumpsys gfxinfo io.github.roc9579.biliflow
 # 解码器实例数（与日志中的 players 数对照）
 adb shell dumpsys media.codec | grep -c "decoder"
-# 设备分级与预载强度覆盖（0 自动 / 1 低端 / 2 中端 / 3 高端，改后重启应用）
-# SettingsStore.preloadTierOverride 默认 0；真机对比低端档时可写入 shared_prefs 的 preload_tier_override
+# 统一播放策略（v0.36.1 起不再有设备档位覆盖；所有受支持机型同一套参数）
 ```

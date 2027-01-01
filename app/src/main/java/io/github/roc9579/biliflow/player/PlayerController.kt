@@ -144,10 +144,10 @@ private class SlotLoadControl(tuning: PlaybackTuning) : LoadControl {
  *
  * M15 增加共享磁盘媒体缓存（SimpleCache）与独立的不出声预加载播放器。
  *
- * v0.20.0 低端机降载（只动预载与可观测性，不动主 Player 与 playUrl 归属）：
- * - 预载 Player 不再在构造时一次性创建 3 个，而是按 [PlaybackTuning.preloadSlots] 懒创建，
- *   低端机最多 1 路；超过上限 / 关闭预载 / 取消预载时立即 release 多余实例。
- * - 滑动 / fling 期间暂停预载（低端直接释放预载 Player），停稳后等主 Player 进入 READY 且
+ * v0.20.0 预载隔离（只动预载与可观测性，不动主 Player 与 playUrl 归属）：
+ * - 预载 Player 不在构造时一次性创建 3 个，而是按 [PlaybackTuning.preloadSlots] 懒创建（统一 1 路）；
+ *   超过上限 / 关闭预载 / 取消预载时立即 release 多余实例。
+ * - 滑动 / fling 期间暂停预载，停稳后等主 Player 进入 READY 且
  *   前方缓冲达标（[PlaybackTuning.preloadMinBufferedAheadMs]）才重新启动预载。
  * - 恢复操作：预载路失败、被系统回收或主 Player 接管同一缓存 key 时只 stop / release 预载槽位，
  *   绝不动主 Player；后续空闲时按需重建预载路即可。
@@ -156,7 +156,7 @@ private class SlotLoadControl(tuning: PlaybackTuning) : LoadControl {
  * - 主播放器前方缓冲 ≥ [PlaybackTuning.preloadMinBufferedAheadMs] 才启动预载，
  *   运行中一旦 < [PlaybackTuning.preloadStopAheadMs] 立即停预载（preload PAUSE event=lowBuffer），
  *   水位恢复且空闲后自动重启；日志带 preloadStarts / preloadCancels / lowBufferStops 计数。
- * - activePlayerCount() 恒 ≤ [PlaybackTuning.maxActivePlayers]（主槽位 + 分级预载路）。
+ * - activePlayerCount() 恒 ≤ [PlaybackTuning.maxActivePlayers]（主槽位 + 预载路）。
  *
  * v0.27.0 三槽位「角色互换」（抖音级切源 / 切页，不再有唯一主 Player 锁死）：
  * - 持有三个固定物理槽位 [slotPlayers]（各绑定一个常驻 PlayerView，运行期绝不新建 / 重建）：
@@ -170,14 +170,13 @@ private class SlotLoadControl(tuning: PlaybackTuning) : LoadControl {
  * - 预览槽位升级时，旧主槽位静音暂停转为保留槽位，原保留槽位清空转为预览槽位；保留槽位升级时
  *   与主槽位对调（预览槽位不动）—— 推荐 ↔ 热门、上一条 ↔ 下一条都可往复互换。
  * - 恢复操作：目标槽位不存在 / 出错 / 处于 IDLE 时互换返回 false，界面回退到「主槽位 setMediaSource
- *   重新加载」路径，绝不重建任何 ExoPlayer 实例；低端机（tuning.previewSlots = 0）只使用主槽位。
+ *   重新加载」路径，绝不重建任何 ExoPlayer 实例。
  *
  * v0.28.0 来源常驻待命槽位（抖音式无感切源）：
- * - 中高端在 3 个互换槽位之外再持有 2 个固定「来源待命」槽位（[SLOT_COUNT] = 5），
+ * - 在 3 个互换槽位之外再持有 2 个固定「来源待命」槽位（[SLOT_COUNT] = 5），
  *   启动时分别解码推荐 / 关注 / 热门中另外两张来源卡片的当前视频到首帧并静音暂停；
  *   切换来源时 [promoteStandbyToMain] 直接把目标来源的待命槽位升为主播放，旧主槽位带着
  *   已解码画面与精确进度原样变成该来源的新待命槽位 —— 切源前视频就已渲染完成，无占位 / 无重载。
- * - 低端机 standbySlots = 0，不启用这两个槽位，沿用 v0.27 的预览 / 保留互换路径。
  */
 class PlayerController(
     context: Context,
@@ -191,10 +190,10 @@ class PlayerController(
     private val appContext = context.applicationContext
 
     /**
-     * 设备分级策略（构造时按内存等级计算一次；用 SettingsStore.preloadTierOverride 强制档位后需重启应用生效）。
-     * 仅影响预载路数、抓帧分辨率、封面占位尺寸与模糊开关，不改变播放 / 手势 / 布局语义。
+     * 统一播放策略（v0.36.1：所有受支持机型同一条参数，仅封面高度随屏幕分辨率换算）。
+     * 仅决定槽位 / 预载 / 抓帧 / 封面尺寸，不改变播放 / 手势 / 布局语义。
      */
-    val tuning: PlaybackTuning = DeviceTuning.detect(appContext, settings?.preloadTierOverride ?: 0)
+    val tuning: PlaybackTuning = DeviceTuning.detect(appContext)
 
     /**
      * 主播放器与预加载播放器共用的磁盘媒体缓存（LRU 256MB）。
@@ -221,8 +220,8 @@ class PlayerController(
     }
 
     /**
-     * 预加载专用播放器池：固定长度 2 的数组，按设备分级只懒创建前 [PlaybackTuning.preloadSlots] 个槽位。
-     * 低端机滑动时直接释放为 null，空闲后再懒创建；播放槽位始终只有下面 [slotPlayers] 这两个。
+     * 预加载专用播放器池：固定长度 2 的数组，按 [PlaybackTuning.preloadSlots] 懒创建（统一 1 路）。
+     * 播放槽位始终只有下面 [slotPlayers] 这 5 个。
      */
     private val preloadPlayers = arrayOfNulls<ExoPlayer>(MAX_PRELOAD_SLOTS)
     private val preloadKeys = arrayOfNulls<String>(MAX_PRELOAD_SLOTS)
@@ -297,7 +296,7 @@ class PlayerController(
     }
 
     /**
-     * 固定物理播放器槽位（中高端 5 个，低端只使用前 3 个）：承担「主播放 / 预览（下一张卡片）/
+     * 固定物理播放器槽位（共 5 个，所有受支持机型一致）：承担「主播放 / 预览（下一张卡片）/
      * 保留（上一张主卡片）/ 两个来源待命（其它来源卡片当前视频）」，角色通过 [promoteAnyToMain] /
      * [promoteStandbyToMain] 互换。实例只在构造时创建一次，运行期绝不新建 / 重建 ExoPlayer；
      * `repeatMode=OFF` 时自动连播由 FeedScreen 在 Ended 时切到下一页，关闭时停在结束帧，不做单曲循环。
@@ -361,12 +360,12 @@ class PlayerController(
     val currentPreviewSlot: Int get() = previewSlotIndex
     val currentReserveSlot: Int get() = reserveSlotIndex
 
-    /** 当前两个「来源待命」物理槽位：主 / 预览 / 保留之外的常驻槽位（中高端 2 个，低端 0 个） */
+    /** 当前两个「来源待命」物理槽位：主 / 预览 / 保留之外的常驻槽位（2 个） */
     fun standbySlots(): List<Int> = (0 until SLOT_COUNT).filter {
         it != mainSlotIndex && it != previewSlotIndex && it != reserveSlotIndex
     }
 
-    /** 物理槽位总数（中高端 5，低端只使用前 3 个）：界面常驻图层据此渲染 */
+    /** 物理槽位总数（5）：界面常驻图层据此渲染 */
     val slotCount: Int get() = SLOT_COUNT
 
     /** 指定物理槽位的播放器实例：界面常驻图层固定绑定各自槽位，角色互换只改图层身份与变换 */
@@ -530,7 +529,7 @@ class PlayerController(
                     }
                     Log.d(
                         TAG,
-                        "firstFrame key=$loadLabel costMs=$costMs tier=${tuning.tier.label} " +
+                        "firstFrame key=$loadLabel costMs=$costMs " +
                             "players=${activePlayerCount()} preloadRunning=${preloadRunningCount()} " +
                             "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount"
                     )
@@ -602,10 +601,8 @@ class PlayerController(
                 "players built on ${Thread.currentThread().name} cost=${SystemClock.elapsedRealtime() - started}ms " +
                     "active=${activePlayerCount()} mainSlot=0 previewSlots=${tuning.previewSlots} slots=$SLOT_COUNT " +
                     "preload=0 limit=${tuning.maxActivePlayers} " +
-                    "tier=${tuning.tier.label} memClass=${tuning.memoryClassMb}MB lowRam=${tuning.lowRamDevice} " +
                     "preloadSlots=${tuning.preloadSlots} coverH=${tuning.coverTargetHeightPx}px " +
-                    "freezeDiv=${tuning.freezeFrameDivisor} codecs=${tuning.maxCodecInstances} " +
-                    "refresh=${tuning.refreshHz}Hz surfaceView=${tuning.surfaceViewEnabled}"
+                    "freezeDiv=${tuning.freezeFrameDivisor}"
             )
         }
         startTicker()
@@ -660,7 +657,7 @@ class PlayerController(
         videoId: String = ""
     ) {
         // 主播放器即将接管该视频：只停掉同一缓存 key 的预载，避免并发读写；
-        // 其余预载槽位继续写缓存，不浪费已经拉取的流量（低端机顺手释放已停槽位）
+        // 其余预载槽位继续写缓存，不浪费已经拉取的流量
         if (cacheKey.isNotEmpty()) stopPreload(cacheKey)
         // 预览槽位若正承载同一缓存键（回退路径主层接管同一视频）：先停掉预览槽位，
         // 避免两路同时解码 / 读同一条缓存；预览画面由主层占位立即兜底
@@ -705,8 +702,8 @@ class PlayerController(
 
     /**
      * 登记后面若干条视频的预载请求（只记录意图，真正启动由 [maybeStartPendingPreload] 门控）。
-     * 门控：未在滑动 / fling、主 Player 正在播放且前方缓冲达标、预载路数不超过设备分级上限。
-     * 低端机最多启动 1 路；多余槽位与失败槽位会立即 release，主 Player 不受影响。
+     * 门控：未在滑动 / fling、主 Player 正在播放且前方缓冲达标、预载路数不超过上限（统一 1 路）。
+     * 多余槽位与失败槽位会立即 release，主 Player 不受影响。
      */
     fun preloadVideos(requests: List<PreloadRequest>) {
         pendingPreloads = requests.filter { it.cacheKey.isNotEmpty() }
@@ -727,7 +724,7 @@ class PlayerController(
 
     /**
      * 刷流拖动 / fling 状态变化（由 FeedScreen 的 scroll 状态驱动）：
-     * - 开始滑动：立刻暂停预载；低端机同时释放预载 Player，使滑动中活跃预载路数为 0；
+     * - 开始滑动：立刻暂停预载（[PlaybackTuning.releasePreloadOnScroll] 为 true 时同时释放预载 Player）；
      * - 停稳：延迟 [PlaybackTuning.preloadIdleDelayMs] 再检查缓冲门控，避开落定动画与首帧渲染。
      */
     fun onFeedScrolling(scrolling: Boolean) {
@@ -752,7 +749,7 @@ class PlayerController(
                 preloadKeys[i] = null
                 val p = preloadPlayers[i] ?: continue
                 runCatching { p.stop() }
-                // 低端机不再保留已停用的预载实例：释放解码器与线程，空闲后再按需重建
+                // 统一释放已停用的预载实例（释放解码器与线程，空闲后再按需重建）
                 if (tuning.releasePreloadOnScroll) releaseSlot(i, "mainTookOver")
                 Log.d(
                     TAG,
@@ -792,7 +789,7 @@ class PlayerController(
             Log.d(
                 TAG,
                 "preload PAUSE event=$event release=$release players=${activePlayerCount()} " +
-                    "preloadRunning=0 limit=${tuning.maxActivePlayers} tier=${tuning.tier.label} " +
+                    "preloadRunning=0 limit=${tuning.maxActivePlayers} " +
                     "preloadStarts=$preloadStartCount preloadCancels=$preloadCancelCount"
             )
         }
@@ -808,11 +805,11 @@ class PlayerController(
         Log.d(
             TAG,
             "preload RELEASE slot=$index event=$event players=${activePlayerCount()} " +
-                "limit=${tuning.maxActivePlayers} tier=${tuning.tier.label}"
+                "limit=${tuning.maxActivePlayers}"
         )
     }
 
-    /** 分级上限收紧或降级时释放多余槽位，保证活跃 ExoPlayer 数不超过设备上限。 */
+    /** 超出预载上限时释放多余槽位，保证活跃 ExoPlayer 数不超过上限。 */
     private fun trimPreloadSlots() {
         for (i in tuning.preloadSlots until MAX_PRELOAD_SLOTS) {
             if (preloadPlayers[i] != null || preloadKeys[i] != null) releaseSlot(i, "trim")
@@ -820,7 +817,7 @@ class PlayerController(
     }
 
     private fun createPreloadPlayer(): ExoPlayer {
-        // 预载路：不出声、无 Surface、只写共享磁盘缓存；LoadControl 按设备分级收紧
+        // 预载路：不出声、无 Surface、只写共享磁盘缓存；LoadControl 统一收紧
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(tuning.preloadMinBufferMs, tuning.preloadMaxBufferMs, 1_000, 1_000)
             .build()
@@ -859,7 +856,7 @@ class PlayerController(
         val ready = state == Player.STATE_READY || state == Player.STATE_ENDED
         val bufferedAhead = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)
         // 缓冲水位 < preloadStopAheadMs：立即停掉正在运行的预载，把带宽全部还给当前视频
-        // 恢复操作：只 stop 预载槽位（release 与否按设备分级），播放槽位不动；水位回升后由本函数自动重启
+        // 恢复操作：只 stop 预载槽位（是否释放由 PlaybackTuning.releasePreloadOnScroll 决定），播放槽位不动；水位回升后由本函数自动重启
         if (state != Player.STATE_ENDED && bufferedAhead < tuning.preloadStopAheadMs &&
             preloadKeys.any { it != null }
         ) {
@@ -877,8 +874,7 @@ class PlayerController(
                 Log.d(
                     TAG,
                     "preload WAIT reason=bufferGate $gate ahead=$bufferedAhead " +
-                        "startAhead=${tuning.preloadMinBufferedAheadMs} stopAhead=${tuning.preloadStopAheadMs} " +
-                        "tier=${tuning.tier.label}"
+                        "startAhead=${tuning.preloadMinBufferedAheadMs} stopAhead=${tuning.preloadStopAheadMs}"
                 )
             }
             return
@@ -886,7 +882,7 @@ class PlayerController(
         lastGateLog = ""
         lastGateLogAtMs = 0L
         val wanted = requests.take(tuning.preloadSlots).map { it.cacheKey }.toSet()
-        // 不在本次请求内（或超出分级上限）的旧预载停止，多余实例立即释放
+        // 不在本次请求内（或超出上限）的旧预载停止，多余实例立即释放
         for (i in 0 until MAX_PRELOAD_SLOTS) {
             val key = preloadKeys[i] ?: continue
             if (i >= tuning.preloadSlots || key !in wanted) {
@@ -910,7 +906,7 @@ class PlayerController(
                 Log.d(
                     TAG,
                     "preloadPlayer CREATE slot=$slot players=${activePlayerCount()} " +
-                        "limit=${tuning.maxActivePlayers} tier=${tuning.tier.label}"
+                        "limit=${tuning.maxActivePlayers}"
                 )
                 created
             }
@@ -1222,7 +1218,7 @@ class PlayerController(
                 TAG,
                 "preview LOAD video=$videoId key=$cacheKey startPos=$startPositionMs " +
                     "costMs=${SystemClock.uptimeMillis() - start} " +
-                    "players=${activePlayerCount()} tier=${tuning.tier.label}"
+                    "players=${activePlayerCount()}"
             )
         }.onFailure {
             slotVideoIds[slot] = null
@@ -1351,7 +1347,7 @@ class PlayerController(
                 TAG,
                 "standby LOAD slot=$slot video=$videoId key=$cacheKey startPos=$startPositionMs " +
                     "costMs=${SystemClock.uptimeMillis() - slotLoadStartedAt[slot]} " +
-                    "players=${activePlayerCount()} tier=${tuning.tier.label}"
+                    "players=${activePlayerCount()}"
             )
         }.onFailure {
             clearSlot(slot)
@@ -1470,8 +1466,7 @@ class PlayerController(
         Log.d(
             TAG,
             "swap promote video=$videoId key=${slotKeys[slot]} slot=$slot->main from=$fromRole play=$play " +
-                "first=${slotFirstFrame[slot]} pos=${p.currentPosition} players=${activePlayerCount()} " +
-                "tier=${tuning.tier.label}"
+                "first=${slotFirstFrame[slot]} pos=${p.currentPosition} players=${activePlayerCount()}"
         )
     }
 
@@ -1614,10 +1609,10 @@ class PlayerController(
         }
 
     private companion object {
-        /** 播放器槽位数量：主 + 预览 + 保留 + 2 个来源待命槽位（角色可互换，实例固定不重建；低端只使用前 3 个）。 */
+        /** 播放器槽位数量：主 + 预览 + 保留 + 2 个来源待命槽位（角色可互换，实例固定不重建）。 */
         const val SLOT_COUNT = 5
 
-        /** 预载数组的物理上限（高端机 2 路）；实际允许路数由 [PlaybackTuning.preloadSlots] 决定。 */
+        /** 预载数组的物理上限（2 路）；实际允许路数由 [PlaybackTuning.preloadSlots] 决定（统一 1 路）。 */
         const val MAX_PRELOAD_SLOTS = 2
 
         /** 媒体缓存上限：保留最近若干条看过的视频片段（含预加载开头），同时不占用过多手机空间。 */

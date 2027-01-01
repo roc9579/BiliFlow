@@ -98,7 +98,7 @@ fun VideoPlaceholder(
      * 不展示清晰的大图，避免切页 / 缓冲时画面像卡在静态海报上。
      */
     soft: Boolean = false,
-    /** 设备分级策略：决定封面请求尺寸与是否启用全屏模糊；默认按本机内存自动分级。 */
+    /** 统一播放策略：决定封面请求尺寸（所有受支持机型同一参数，仅随屏幕分辨率换算）。 */
     tuning: PlaybackTuning? = null
 ) {
     Box(
@@ -113,7 +113,7 @@ fun VideoPlaceholder(
         if (cover.isNotBlank()) {
             val context = LocalContext.current
             val activeTuning = remember(context, tuning) { tuning ?: DeviceTuning.detect(context) }
-            // 占位底图降载：按实际显示高度（设备分级下采样）请求，不再用 Size.ORIGINAL 全尺寸进内存 /
+            // 占位底图降载：按实际显示高度（统一策略降采样）请求，不再用 Size.ORIGINAL 全尺寸进内存 /
             // 上传 GPU；与 FeedScreen.prefetchCovers 使用同一尺寸，Coil 内存缓存 key 才能命中。
             val coverSize = remember(activeTuning) {
                 Size(activeTuning.coverRequestWidthPx, activeTuning.coverTargetHeightPx)
@@ -131,20 +131,14 @@ fun VideoPlaceholder(
                 modifier = Modifier
                     .fillMaxSize()
                     // 性能（v0.30.0）：占位不再使用整屏 Modifier.blur（RenderEffect 离屏层）——
-                    // 封面本身已按设备分级降采样进内存，再叠一层整屏模糊会在切源动画首帧重建离屏层；
+                    // 封面本身已按统一策略降采样进内存，再叠一层整屏模糊会在切源动画首帧重建离屏层；
                     // 柔和氛围由下方压暗叠层实现，不再额外消耗 GPU。
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
-                        Color.Black.copy(
-                            alpha = when {
-                                !soft -> 0.16f
-                                activeTuning.softBlurEnabled -> 0.32f
-                                else -> 0.46f
-                            }
-                        )
+                        Color.Black.copy(alpha = if (!soft) 0.16f else 0.46f)
                     )
             )
         }

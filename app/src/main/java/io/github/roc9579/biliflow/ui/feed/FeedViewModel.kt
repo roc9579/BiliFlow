@@ -275,7 +275,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
         Log.d(
             TAG,
             "onPageChanged fromUrlCache=$fromCache player=${System.identityHashCode(player)} " +
-                "tier=${controller.tuning.tier.label} players=${controller.activePlayerCount()}"
+                "players=${controller.activePlayerCount()}"
         )
         return PlayLoadResult(streams, fromCache, key)
     }

@@ -29,12 +29,12 @@
 
 ## 2. 播放架构（按需保留的硬底线）
 
-1. **App 级单例 `PlayerController` 持有 5 个固定 ExoPlayer 槽位**（主播放 / 预览 = 下一张 / 保留 = 上一张 / 2 个来源待命；低端只用主槽位）。运行期**绝不新建 / 重建 Player 或 PlayerView**；禁止在 Composable 内建 Player、发请求。
+1. **App 级单例 `PlayerController` 持有 5 个固定 ExoPlayer 槽位**（主播放 / 预览 = 下一张 / 保留 = 上一张 / 2 个来源待命；所有受支持机型一致，不再分档）。运行期**绝不新建 / 重建 Player 或 PlayerView**；禁止在 Composable 内建 Player、发请求。
 2. **切页 / 切源优先角色互换（零重载）**：目标视频已被预览 / 保留 / 待命槽位承载时，直接把该槽位升级为主播放（不 setMediaSource / 不 prepare / 不重建视图）；只有目标未被承载或槽位不可用才回退主槽位重载，且依然不新建实例。
 3. **视频层统一原生 `SlotVideoStage`（SurfaceView 直通合成）**：5 个固定槽位收进原生容器、`withFrameNanos` 同步轨道；Android 13 及以下 `SurfaceView.setAlpha` 不生效，不可见槽位一律用**位移移出屏幕**隐藏；容器 alpha 恒为 1（Android 15+ 与 SurfaceView.alpha 相乘会整屏黑）。不得回退为 Compose `graphicsLayer` 直接变换 SurfaceView。
 4. **帧隔离**：逐帧变化的动画值、滚动偏移、播放进度只允许在 `graphicsLayer{}` / `drawBehind` / `Canvas` 绘制 lambda 中读取，组合期禁止读取（动画期间根作用域重组 = 0）。
 5. 主线程禁令：不同步访问 Keystore / 磁盘 / 同步 binder；禁用整屏 `RenderEffect` / `Modifier.blur`；重型浮层（面板 / 抽屉 / 卡片页）只在可见或退场期间入组合，隐藏后延迟卸载。
-6. `playUrl` 在 ViewModel 内按 `bvid_cid_qn` 缓存，回滑同一视频不得重新请求；预载 / 待命槽位按设备分级（`PlaybackTuning`）门控，滑动中让带宽给当前视频。
+6. `playUrl` 在 ViewModel 内按 `bvid_cid_qn` 缓存，回滑同一视频不得重新请求；预载 / 待命槽位按统一 `PlaybackTuning` 门控（所有受支持机型同一策略，不再按设备分档），滑动中让带宽给当前视频。
 7. 内存缓存必须有上限（位图缓存、URL 映射表等一切随会话增长的数据），淘汰策略写入注释。
 8. **播放地址容错与过期感知**：playurl 解析必须保留 `baseUrl + backupUrl` 全部候选并按可靠性排序（mcdn / mountaintoys 等实测 403 / 拒连的边缘节点垫后）；播放器数据源必须带候选故障切换（`FailoverDataSource`，连接失败 / HTTP 非 2xx / 读中断流自动换节点），不得把单个 CDN 节点的 `Source error` 直接暴露给用户；playUrl 内存 / 磁盘缓存必须按 URL 内 `deadline` 提前作废，错误重试必须同时清掉会话播放记忆里的旧 `streams`（否则重试只会重复请求同一批失效地址）。
 9. **暂停态 seek 必须能刷帧**：主槽位 `LoadControl` 在 `playWhenReady=false` 时仍须允许少量加载（≤2s），否则暂停态点击进度条 / 精细调帧 seek 到未缓冲位置会永久停在 `BUFFERING`、画面不刷新；精细拖动期间 seek 必须「单飞 + 合并」（上一发完成后再投最新目标），不得用固定间隔连续 `seekTo` 打断前一次。
