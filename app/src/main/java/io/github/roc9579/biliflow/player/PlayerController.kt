@@ -105,8 +105,15 @@ private class SlotLoadControl(tuning: PlaybackTuning) : LoadControl {
         delegate.retainBackBufferFromKeyframe(playerId)
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
-        // 暂停的槽位（待命首帧就绪 / 预览首帧就绪 / 用户暂停）立即停载，把带宽让给正在播放的主槽位
-        if (!parameters.playWhenReady) return false
+        if (!parameters.playWhenReady) {
+            // 辅助槽位（待命 / 预览首帧就绪后暂停）立即停载，把带宽让给主槽位
+            if (!mainRole) return false
+            // v0.35.2：主槽位暂停态仍允许少量加载（≤ 2s）。暂停态点击进度条 / 精细调帧 seek
+            // 到未缓冲位置时需要读回关键帧解码出目标帧；若完全停载，播放器会一直停在
+            // BUFFERING、画面永远不刷新（真机日志：seek 后 state 一直为 2）。
+            if (parameters.rebuffering) return true
+            return parameters.bufferedDurationUs < auxMaxUs && delegate.shouldContinueLoading(parameters)
+        }
         if (!mainRole) {
             return parameters.bufferedDurationUs < auxMaxUs && delegate.shouldContinueLoading(parameters)
         }
@@ -251,6 +258,12 @@ class PlayerController(
     /** 主播放器当前加载的视频流地址（供进度条长按帧预览后台取帧；本地示例为空） */
     var currentVideoUrl: String = ""
         private set
+    /** 主播放器当前流的全部候选 CDN 地址（帧预览解码器按顺序尝试建立连接，v0.35.2） */
+    var currentVideoUrls: List<String> = emptyList()
+        private set
+    /** 精细调帧单飞 seek 状态：在途期间暂存最新目标，播放器回到 READY 后再投下一发（v0.35.2） */
+    private var scrubSeekInFlight = false
+    private var scrubSeekPendingMs: Long? = null
     /** 主 Player 当前承载的稳定缓存 key：预载门控会跳过它，避免把正在播的视频再预载一遍。 */
     private var currentMainKey = ""
     /** 最近一次主播放 / 切档设置的倍速：角色互换后给新的主播放器恢复同一倍速 */
@@ -476,8 +489,17 @@ class PlayerController(
             }
             syncState()
             syncProgress()
-            // 主播放器缓冲就绪后立刻尝试启动挂起的预载（仍需满足前方缓冲阈值）
-            if (playbackState == Player.STATE_READY) maybeStartPendingPreload()
+            if (playbackState == Player.STATE_READY) {
+                // 精细调帧单飞 seek 完成：若拖动期间又产生了新目标，立刻续投下一发
+                if (scrubSeekInFlight) {
+                    scrubSeekInFlight = false
+                    val pending = scrubSeekPendingMs
+                    scrubSeekPendingMs = null
+                    if (pending != null) seekForFineScrub(pending)
+                }
+                // 主播放器缓冲就绪后立刻尝试启动挂起的预载（仍需满足前方缓冲阈值）
+                maybeStartPendingPreload()
+            }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -606,6 +628,7 @@ class PlayerController(
         currentMainKey = ""
         loadLabel = "local"
         currentVideoUrl = ""
+        currentVideoUrls = emptyList()
         currentSpeed = speed
         val slot = mainSlotIndex
         slotVideoIds[slot] = null
@@ -657,6 +680,7 @@ class PlayerController(
         pendingPreloads = pendingPreloads.filterNot { it.cacheKey == cacheKey }
         loadLabel = cacheKey.ifEmpty { "no-cache" }
         currentVideoUrl = streams.videoUrl
+        currentVideoUrls = streams.allVideoUrls
         currentSpeed = speed
         beginLoad(speed, startPositionMs)
         val source = if (cacheKey.isNotEmpty()) {
@@ -1084,8 +1108,32 @@ class PlayerController(
     }
 
     fun seekTo(positionMs: Long) {
+        // 普通 seek 覆盖精细调帧的在途状态：一切以这次明确目标为准
+        scrubSeekInFlight = false
+        scrubSeekPendingMs = null
         val duration = player.duration.coerceAtLeast(0L)
-        player.seekTo(positionMs.coerceIn(0L, duration))
+        val target = positionMs.coerceIn(0L, duration)
+        player.seekTo(target)
+        syncProgress()
+    }
+
+    /**
+     * 精细调帧专用 seek（v0.35.2）：暂停态逐帧拖动时，每发一次 seek 播放器都会进入 BUFFERING
+     * 解码到目标帧；若固定 70ms 连续 seekTo，前一次还没完成就被下一次打断，画面永远不刷新
+     * （真机日志：连续 seek 期间 state 一直是 2/BUFFERING）。这里做「单飞 + 合并」：
+     * 在途期间只记录最新目标，等播放器回到 READY（上一发完成、画面已出）再投下一发；
+     * 拖动停下后最后一发一定会被投放，画面最终精确落在帧队列位置。
+     */
+    fun seekForFineScrub(positionMs: Long) {
+        val duration = player.duration.coerceAtLeast(0L)
+        val target = positionMs.coerceIn(0L, duration)
+        if (scrubSeekInFlight) {
+            scrubSeekPendingMs = target
+            return
+        }
+        scrubSeekInFlight = true
+        scrubSeekPendingMs = null
+        player.seekTo(target)
         syncProgress()
     }
 
@@ -1100,7 +1148,9 @@ class PlayerController(
                 p.setScrubbingModeParameters(
                     ScrubbingModeParameters.Builder()
                         .setDisabledTrackTypes(setOf(C.TRACK_TYPE_AUDIO))
-                        .setFractionalSeekTolerance(0.05, 0.05)
+                        // v0.35.2：容差从 5% 总时长改为 0——旧值会让画面就近落到几秒外的关键帧，
+                        // 与帧队列当前时间对不上；精确 seek（配合尾帧补偿节流）画面才跟手落到当前帧
+                        .setFractionalSeekTolerance(0.0, 0.0)
                         .setShouldIncreaseCodecOperatingRate(true)
                         .build()
                 )
@@ -1406,6 +1456,7 @@ class PlayerController(
         _loadAspect.value = aspectOf(slotVideoSizes[slot])
         currentMainKey = slotKeys[slot]
         currentVideoUrl = slotUrls[slot]
+        currentVideoUrls = slotStreams[slot]?.allVideoUrls ?: listOfNotNull(slotUrls[slot].takeIf { it.isNotEmpty() })
         // 互换后该视频成为主播放：停掉同键预载并移出待预载列表（与 loadStreams 保持同一恢复语义）
         if (currentMainKey.isNotEmpty()) {
             stopPreload(currentMainKey)

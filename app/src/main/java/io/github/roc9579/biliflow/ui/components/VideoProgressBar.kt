@@ -113,8 +113,8 @@ fun VideoProgressBar(
     playing: Boolean = false,
     /** 视频帧率：长按精细调节时把时间换算成帧号显示（默认 30fps） */
     fps: Int = 30,
-    /** 当前视频的播放地址：长按精细调节时用它后台解出时间轴缩略图与精确帧预览 */
-    videoUrl: String? = null,
+    /** 当前视频流的全部候选地址：长按精细调节时按顺序尝试后台解出时间轴缩略图 */
+    videoUrls: List<String> = emptyList(),
     /** 长按精细调节是否激活（v0.34.0：由外层持有，松手后保持帧队列，点空白才退出） */
     fineActive: Boolean = false,
     /** 精细调节当前预览位置（0..1） */
@@ -163,8 +163,9 @@ fun VideoProgressBar(
     }
 
     // 帧预览加载器：视频地址变化（切视频 / 切清晰度）时重建，释放旧 Retriever
-    val frameLoader = remember(videoUrl) {
-        videoUrl?.takeIf { it.isNotBlank() }?.let { FrameThumbnailLoader(it) }
+    val frameLoader = remember(videoUrls) {
+        videoUrls.filter { it.isNotBlank() }.distinct().takeIf { it.isNotEmpty() }
+            ?.let { FrameThumbnailLoader(it) }
     }
     val density = LocalDensity.current
     // 释放只跟视频地址（frameLoader 重建）绑定：v0.34.0 修复——原先 onDispose 同时挂在 playing 上，
@@ -180,7 +181,11 @@ fun VideoProgressBar(
             val loader = frameLoader
             val heightPx = with(density) { 52.dp.roundToPx() }
             preJob = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                delay(4_000L)
+                // v0.35.2：播放稳定 1.2s 就先建 Retriever（首次 setDataSource 要探测 ~1-2s），
+                // 长按即可直接出帧；之前 4s 才建，冷启后马上长按会赶不上导致帧队列空白
+                delay(1_200L)
+                loader.warmUp()
+                delay(2_800L)
                 val center = progressProvider?.invoke()?.positionMs ?: 0L
                 for (offset in longArrayOf(-2_000L, -1_000L, 0L, 1_000L, 2_000L)) {
                     runCatching { loader.frameAt((center + offset).coerceAtLeast(0L), heightPx, exact = false) }
@@ -193,7 +198,8 @@ fun VideoProgressBar(
     }
     // 长按进入精细调节时才建立 Retriever（v0.33.1）：避免滑动经过的每条视频都起 MMR 探测
     LaunchedEffect(fineActive, frameLoader) {
-        if (fineActive) frameLoader?.warmUp()
+        // 长按进入时强制重试：允许对之前网络抖动失败的节点重新建立解码器
+        if (fineActive) frameLoader?.warmUp(force = true)
     }
 
     val context = LocalContext.current
@@ -299,6 +305,17 @@ fun VideoProgressBar(
                                     var fineAnchor = 0f
                                     var lastX = downX
                                     var finished = false
+                                    // v0.35.2 时间域灵敏度：手指横向位移按「整屏宽 = FineSeekWindowMs」换算，
+                                    // 与视频总时长无关；向左滑前进、向右滑回退（手指拖动方向 = 胶片移动方向）
+                                    fun fineFractionAt(totalDx: Float): Float {
+                                        val dur = durationNow()
+                                        val delta = if (dur > 0L) {
+                                            totalDx / widthPx * (FineSeekWindowMs / dur)
+                                        } else {
+                                            totalDx / widthPx * 0.02f
+                                        }
+                                        return (fineAnchor - delta).coerceIn(0f, 1f)
+                                    }
                                     while (!finished) {
                                         // 手指静止时不会有指针事件：待定阶段用超时等待长按窗口
                                         val event = if (mode == 0) {
@@ -334,9 +351,7 @@ fun VideoProgressBar(
                                         }
                                         if (mode == 2) {
                                             // 与帧队列的胶片手感一致：向左滑前进、向右滑回退（手指拖动方向=胶片移动方向）
-                                            val frac = (fineAnchor - (lastX - downX) / widthPx * FineSeekScale)
-                                                .coerceIn(0f, 1f)
-                                            latestOnFineDrag(frac)
+                                            latestOnFineDrag(fineFractionAt(lastX - downX))
                                             change.consume()
                                         } else if (mode == 1) {
                                             dragFraction = fractionAt(lastX)
@@ -354,9 +369,7 @@ fun VideoProgressBar(
                                                 }
                                                 2 -> {
                                                     // 松手：落到当前帧但保持精细模式（帧队列保留，等待后续左右滑动 / 点空白退出）
-                                                    val frac = (fineAnchor - (lastX - downX) / widthPx * FineSeekScale)
-                                                        .coerceIn(0f, 1f)
-                                                    latestOnFineRelease(frac)
+                                                    latestOnFineRelease(fineFractionAt(lastX - downX))
                                                 }
                                                 else -> {
                                                     // 快速点击：保持原行为，跳转到点击位置
@@ -662,7 +675,7 @@ private fun NyanCatSprite(frames: List<ImageBitmap>, modifier: Modifier = Modifi
 }
 
 /** 长按精细调节的灵敏度：整条轨道对应总时长的 8%（约每像素 1 帧）。 */
-private const val FineSeekScale = 0.08f
+private const val FineSeekWindowMs = 1500f
 
 /** 帧号（从 0 开始）：按视频帧率把毫秒换算为帧索引。 */
 internal fun frameIndex(ms: Long, fps: Int): Int {

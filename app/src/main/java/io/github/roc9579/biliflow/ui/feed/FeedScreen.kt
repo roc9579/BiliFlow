@@ -301,7 +301,7 @@ fun FeedScreen(
     /** 长按进度条精细调节：长按触发后进入，松手保持，左右滑动调帧，点空白退出 */
     var fineActive by remember { mutableStateOf(false) }
     var fineFraction by remember { mutableFloatStateOf(0f) }
-    var fineLastSeekAt by remember { mutableLongStateOf(0L) }
+
     /** 预览层负责的页索引（通常是 settledPage + 1）：主播放器接管当前页后才前移 */
     var previewPage by remember { mutableIntStateOf(1) }
     var feedSwitching by remember { mutableStateOf(false) }
@@ -1345,25 +1345,25 @@ fun FeedScreen(
         if (!fineActive) {
             fineWasPlaying = controller.player.playWhenReady || controller.player.isPlaying
             controller.player.pause()
-            controller.setScrubbingMode(true)
+            // v0.35.2：精细暂停取帧不用 scrubbing mode（禁用音轨 / 容差路径会让暂停 seek 一直停在
+            // BUFFERING 不刷新画面）；改用暂停态精确 seek，画面实时跟随帧队列
+            controller.setScrubbingMode(false)
         }
         fineActive = true
         fineFraction = anchorFraction.coerceIn(0f, 1f)
-        fineLastSeekAt = SystemClock.uptimeMillis()
     }
 
-    /** 精细调节拖动：按帧更新预览位置并节流 seek，让主画面跟手变化 */
+    /**
+     * 精细调节拖动：实时更新预览位置并驱动主体画面跟到当前进度。
+     * v0.35.2：seek 交给控制器做「单飞 + 合并」——上一次暂停态 seek 完成（READY、画面已刷新）
+     * 才投下一发，过程中的新目标只覆盖 pending，拖动停下的最后一帧一定被投放；
+     * 不再用固定 70ms 定时打断（旧实现连续 seek 让播放器一直处于 BUFFERING，画面完全不刷新）。
+     */
     fun dragFineSeek(fraction: Float) {
         if (!fineActive) return
         fineFraction = fraction.coerceIn(0f, 1f)
         val duration = controller.progress.value.durationMs
-        if (duration > 0L) {
-            val now = SystemClock.uptimeMillis()
-            if (now - fineLastSeekAt >= 80L) {
-                fineLastSeekAt = now
-                controller.seekTo((fineFraction * duration).toLong())
-            }
-        }
+        if (duration > 0L) controller.seekForFineScrub((fineFraction * duration).toLong())
     }
 
     /** 精细调节松手：落到当前帧，保持精细模式与帧队列（等待后续左右滑动或点空白退出） */
@@ -3585,7 +3585,7 @@ fun FeedScreen(
                     boosted = isVisualPage && playbackSpeed != 1f,
                     playing = isVisualPage && rawPlaybackState == PlaybackState.Playing,
                     // 长按精准调节：后台用当前视频流解帧做缩略图条与大图预览
-                    videoUrl = if (isVisualPage) controller.currentVideoUrl else null,
+                    videoUrls = if (isVisualPage) controller.currentVideoUrls else emptyList(),
                     // v0.34.0：长按不跳转、保持当前进度；松手后帧队列保持，可继续左右滑动调帧，点空白退出
                     fineActive = isVisualPage && fineActive,
                     fineFraction = fineFraction,
@@ -3616,7 +3616,8 @@ fun FeedScreen(
                 if (isCurrentPage && muted && !fineActive && !showSpeedMenu &&
                     audioRowCenterY > 0f && rootRect != Rect.Zero && trackEndX > 0f
                 ) {
-                    val muteSize = (w * 0.118f).coerceIn(44.dp, 56.dp)
+                    // v0.35.3：直径取上一版（w*0.118 ≈ 46dp）与 2/3 版（≈ 31dp）的中间值（5/6，约 39dp）
+                    val muteSize = (w * 0.118f * (5f / 6f)).coerceIn(34.dp, 50.dp)
                     val muteCenterX = trackEndX - rootRect.left
                     val muteCenterY = audioRowCenterY
                     LiquidGlassSurface(
@@ -3640,7 +3641,7 @@ fun FeedScreen(
                             imageVector = AppIcons.SpeakerMuted,
                             contentDescription = "取消静音",
                             tint = BiliFlowTokens.BiliPink,
-                            modifier = Modifier.size(muteSize * 0.46f)
+                            modifier = Modifier.size(muteSize * 0.52f)
                         )
                     }
                 }
@@ -3671,11 +3672,14 @@ fun FeedScreen(
                                         if (dragging) {
                                             val dx = x - lastX
                                             if (dx != 0f) {
-                                                // 手感与帧队列一致：向左滑前进、向右滑回退
-                                                dragFineSeek(
-                                                    (fineFraction - dx / widthPx * FINE_SEEK_SCALE)
-                                                        .coerceIn(0f, 1f)
-                                                )
+                                                // 手感与帧队列一致：向左滑前进、向右滑回退。
+                                                // v0.35.2：按时间域换算（整屏宽 ≈ FINE_SEEK_WINDOW_MS 毫秒），
+                                                // 不再按总时长百分比——长视频不会「滑一点就跳一大段」。
+                                                val dur = controller.progress.value.durationMs
+                                                if (dur > 0L) {
+                                                    val delta = dx / widthPx * (FINE_SEEK_WINDOW_MS / dur)
+                                                    dragFineSeek((fineFraction - delta).coerceIn(0f, 1f))
+                                                }
                                             }
                                             change.consume()
                                         }
@@ -4542,8 +4546,13 @@ private const val TAG_PERF = "BiliFlowPlayback"
 private fun formatSpeed(speed: Float): String =
     "%.2f".format(speed).trimEnd('0').trimEnd('.').ifEmpty { "1" }
 
-/** 长按精细调节灵敏度：横向滑过整屏宽度对应总时长的 8%（每像素约亚帧级）。 */
-private const val FINE_SEEK_SCALE = 0.08f
+/**
+ * 长按精细调节灵敏度（v0.35.2）：横向滑过整屏宽度对应的**时间**（毫秒），与视频总时长无关。
+ * 1500ms/整屏 ≈ 30fps 视频每帧约 6dp 手指位移，逐帧微调好控，长视频也不会滑一点就跳几秒。
+ */
+private const val FINE_SEEK_WINDOW_MS = 1500f
+
+
 
 /** 抖音式倍速档位（v0.35.0 补齐 0.5x 与 4x 两端）。 */
 internal val SpeedOptions = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f, 4f)
