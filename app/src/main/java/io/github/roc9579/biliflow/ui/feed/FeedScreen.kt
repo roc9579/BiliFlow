@@ -22,7 +22,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -216,28 +215,20 @@ fun FeedScreen(
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { feedItems.size })
     // 切来源 / 恢复现场时先把「目标页」当作当前页：列表替换与滚动到位之间不会对中间页误触发播放加载
     var pendingPage by remember { mutableStateOf<Int?>(null) }
-    // UX_SPEC §3「播放提前」：手指拖动跨过半页即把播放目标切到下一页（未抬手就起播），
-    // 不等 settledPage；惯性阶段只认最终落定页，避免 fling 经过中间页时误加载。
+    // UX_SPEC §3「播放提前」：手指拖动 / 惯性滑动跨过半页即把播放目标切到下一页（未落定就起播）。
+    // flingBehavior 已限定 PagerSnapDistance.atMost(1)——每次 fling 最多跨 1 页，跨过半页瞬间的
+    // currentPage 就是落定目标，因此拖动与惯性阶段都在跨页瞬间推进 playbackPage：
+    // 共享视频层的内容身份与视觉页同帧对齐，快速惯性滑动不再把上一条视频的画面骑在新页位置上（残帧）。
     // 帧预算（v0.30.0）：拖动状态 / 分页状态全部在 snapshotFlow 协程里观察，不在组合期读取
     // （combine collectIsDraggedAsState + LaunchedEffect key 会让根作用域在每次按下 / 过半页时重组）。
     var playbackPage by remember { mutableIntStateOf(0) }
     LaunchedEffect(pagerState) {
-        var dragged = false
-        launch {
-            pagerState.interactionSource.interactions.collect { interaction ->
-                when (interaction) {
-                    is DragInteraction.Start -> dragged = true
-                    is DragInteraction.Stop, is DragInteraction.Cancel -> dragged = false
-                    else -> Unit
-                }
-            }
-        }
         snapshotFlow {
             Triple(pagerState.isScrollInProgress, pagerState.settledPage, pagerState.currentPage)
         }.collect { (scrolling, settled, current) ->
             if (!scrolling) {
                 playbackPage = settled
-            } else if (dragged && current != playbackPage) {
+            } else if (current != playbackPage) {
                 playbackPage = current
             }
         }
@@ -420,6 +411,22 @@ fun FeedScreen(
     }
 
     /**
+     * 登记首帧级占位图（LRU 上限 [MAX_FIRST_FRAMES]）：每张是 1/4 屏位图（1440p 屏 ≈1.1MB），
+     * 无上限会随刷流累积——反复切源 / 长刷后堆里几十上百 MB 位图，GC 越来越频繁，卡顿明显递增。
+     * 淘汰时优先保留刚登记的一条，其余按进入顺序淘汰。
+     */
+    fun rememberFirstFrame(videoId: String, frame: ImageBitmap) {
+        firstFrames.remove(videoId)
+        firstFrames[videoId] = frame
+        while (firstFrames.size > MAX_FIRST_FRAMES) {
+            val evict = firstFrames.keys.firstOrNull { it != videoId }
+                ?: firstFrames.keys.firstOrNull()
+                ?: break
+            firstFrames.remove(evict)
+        }
+    }
+
+    /**
      * 后台抓取一条视频的首帧（1/3 屏宽小图）作为首帧级占位：先用已解析的 videoUrl 走
      * [android.media.MediaMetadataRetriever]（仅读首帧关键帧，不建解码器 / Player），
      * 失败或本地示例直接返回 null，由封面占位兜底。不阻塞主线程、不影响播放。
@@ -436,7 +443,7 @@ fun FeedScreen(
             loader.release()
         }
         if (bitmap != null) {
-            firstFrames[video.id] = bitmap
+            rememberFirstFrame(video.id, bitmap)
             Log.d(TAG_PERF, "firstFrameGrab video=${video.id} size=${bitmap.width}x${bitmap.height}")
         }
         return bitmap
@@ -1962,7 +1969,7 @@ fun FeedScreen(
                 scope.launch {
                     val frame = captureCurrentFrame()
                     if (frame != null && !firstFrames.containsKey(current.id)) {
-                        firstFrames[current.id] = frame
+                        rememberFirstFrame(current.id, frame)
                     }
                 }
             }
@@ -2031,6 +2038,13 @@ fun FeedScreen(
             // 滑动 / fling 期间暂停预载（低端直接释放预载 Player，活跃 ExoPlayer 恒为 1），
             // 停稳且主播放器缓冲达标后才重新启动预载（门控在 PlayerController 内）
             controller.onFeedScrolling(scrolling)
+            // 切源残留的旧页冻结底图只跟随横向轨道（translationX=sourceDragPx），不跟随竖向轨道：
+            // 开始竖向滑动时立即撤下，避免新页画面未就绪期间底图停在屏幕中央形成残帧
+            if (scrolling && !feedSwitching && showOutgoingBackdrop) {
+                showOutgoingBackdrop = false
+                outgoingVideo = null
+                outgoingFrame = null
+            }
             // 抓帧放到独立协程：collect 立即继续接收滚动状态，不被后台读回阻塞
             if (scrolling && latestPartCid == 0L) {
                 val snapshotVideo = latestVideo
@@ -4031,6 +4045,9 @@ private data class PlaybackMemory(
 )
 
 /** 与 PlayerController / FeedViewModel 共用的播放观测日志 tag，便于真机前后对比。 */
+/** 首帧级占位图缓存上限：12 张 1/4 屏位图 ≈ 13MB（1440p），够覆盖回看 / 切源 / 相邻页占位又不无限累积。 */
+private const val MAX_FIRST_FRAMES = 12
+
 private const val TAG_PERF = "BiliFlowPlayback"
 
 /** 倍速档位文字：去掉尾部的 0 与小数点（1f → "1"，0.75f → "0.75"，1.25f → "1.25"）。 */

@@ -1,8 +1,10 @@
 # 版本线
 
-> 交互与播放硬约束以 [UX_SPEC.md](UX_SPEC.md) 为准；需求与实现记录见 [需求方案.md](需求方案.md)。
+> 交互手势与播放架构底线以 [UX_SPEC.md](UX_SPEC.md) 为准。
 
 ## 当前版本
+
+**v0.31.2（M35，源码，未发版）**：快速滑动残帧修复 + 反复切源卡顿累积治理——① **残帧根因**：惯性 fling 期间 `playbackPage` 只认落定页（旧逻辑刻意不让惯性阶段推进），跨过半页后共享视频层的内容身份仍停在上一条视频，旧画面骑在新页轨道位置上形成残帧；现在利用 `PagerSnapDistance.atMost(1)`（每次 fling 最多跨 1 页、跨半页时的 `currentPage` 即落定目标）把拖动与惯性阶段统一为「跨半页瞬间推进 `playbackPage`」，与视觉页同帧对齐，预览槽位就绪时跨半页直接零重载互换（实测连续 6 次 fling 全部 `swapPromote first=true`）。② 切源残留的旧页冻结底图只跟随横向轨道，开始竖向滑动时立即撤下，不再滞留屏幕中央。③ **卡顿累积根因**：首帧级占位图缓存 `firstFrames` 无上限（每条视频一张 1/4 屏位图 ≈1.1MB，长刷 / 反复切源累积几十上百 MB → GC 递增），加 LRU 上限 12 张；`PlayerController` 的签名 URL → 缓存 key 映射表加上限 512。8gen3 真机复测：连续快速竖滑 + 反复左右切源总 janky 0.02%（25195 帧）、P99 12ms、GPU P95 8ms，TOTAL PSS 184MB 无膨胀，FATAL 0；文档同步精简（UX_SPEC 只保留手势规范与架构底线，删除需求方案 / 优化路线图历史文档）。
 
 **v0.31.1（M34，源码，未发版）**：显示正确性回退与系统状态栏修复——8gen3 真机实测 v0.31.0 的 SurfaceView 方案存在三类显示缺陷：① 5 个独立 HWC SurfaceView 层不跟随 Compose `alpha=0` / `graphicsLayer` 变换，快速滑动与切源时「某一帧卡在屏幕中间」「UI 跟手滑走但视频主体停在原地」；② Android 16 / MIUI 在 edge-to-edge 下把系统栏时间 / 信号图标渲染成黑色（黑底不可见）。修复：① `VideoPlayer` 与 `FeedScreen` 统一回退 TextureView（删除 `player_surface_view.xml`、PixelCopy 抓帧分支，`surfaceViewEnabled=false`），保留 `setKeepContentOnPlayerReset(true)`、R8 + Baseline Profile、后台播放器构造、首帧全覆盖、非当前页降载与全部 P2 优化；② `MainActivity` 显式 `WindowInsetsControllerCompat.isAppearanceLightStatusBars=false` / `isAppearanceLightNavigationBars=false`，状态栏时间 / 信号 / 电量恢复正常；③ `FrameThumbnailLoader` 增加 `released` 标记消除异步释放时的线程池拒绝警告，DASH 预览取帧失败降级为 debug 日志。8gen3 复测：SurfaceFlinger 中本应用 SurfaceView 层 0 个；快速竖滑（80ms）与连续快速切源（推荐→热门→关注→推荐，60–69ms firstFrame、hits=3 misses=0）UI 与视频严格同步、无卡帧；五大场景 `gfxinfo` janky 0%、Missed Vsync / Slow UI / Slow draw 全 0（竖滑稳态 P90/P95/P99 6–9/9–11/23–30ms，GPU P95 3–8ms）；播放 / 暂停 / 拖动 seek / 倍速 / 弹幕开关 / 双击评论 / 横拖切源 / 抽屉 / 搜索全部正常，FATAL 0；37 项单测通过。
 

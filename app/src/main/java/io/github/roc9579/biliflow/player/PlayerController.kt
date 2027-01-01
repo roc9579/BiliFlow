@@ -199,6 +199,15 @@ class PlayerController(
     private val urlCacheKeys = ConcurrentHashMap<String, String>()
 
     /**
+     * 登记 URL → 缓存 key 映射：签名 URL 每次重新解析都不同，长刷 / 反复切源会无限累积。
+     * 超限整体清空即可——映射只影响磁盘缓存命中，清空后下次解析会重新登记，不影响播放正确性。
+     */
+    private fun registerCacheKeyUrl(url: String, key: String) {
+        if (urlCacheKeys.size >= 512) urlCacheKeys.clear()
+        urlCacheKeys[url] = key
+    }
+
+    /**
      * 预加载专用播放器池：固定长度 2 的数组，按设备分级只懒创建前 [PlaybackTuning.preloadSlots] 个槽位。
      * 低端机滑动时直接释放为 null，空闲后再懒创建；播放槽位始终只有下面 [slotPlayers] 这两个。
      */
@@ -868,11 +877,11 @@ class PlayerController(
             .setCacheKeyFactory { spec: DataSpec -> urlCacheKeys[spec.uri.toString()] ?: spec.uri.toString() }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         val sourceFactory = ProgressiveMediaSource.Factory(cacheFactory)
-        urlCacheKeys[streams.videoUrl] = "$cacheKey-v"
+        registerCacheKeyUrl(streams.videoUrl, "$cacheKey-v")
         val videoSource = sourceFactory.createMediaSource(mediaItem(streams.videoUrl, title, author))
         val audioUrl = streams.audioUrl?.takeIf { it.isNotEmpty() }
         return if (audioUrl != null) {
-            urlCacheKeys[audioUrl] = "$cacheKey-a"
+            registerCacheKeyUrl(audioUrl, "$cacheKey-a")
             MergingMediaSource(videoSource, sourceFactory.createMediaSource(mediaItem(audioUrl, title, author)))
         } else {
             videoSource
@@ -1309,7 +1318,7 @@ class PlayerController(
             }
             for ((url, key, limit) in targets) {
                 runCatching {
-                    urlCacheKeys[url] = key
+                    registerCacheKeyUrl(url, key)
                     val dataSource = cacheFactory.createDataSource()
                     val spec = DataSpec.Builder()
                         .setUri(android.net.Uri.parse(url))

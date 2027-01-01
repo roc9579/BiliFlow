@@ -1,6 +1,6 @@
 # 代码结构与开发流程
 
-> 交互与播放硬约束以 [UX_SPEC.md](UX_SPEC.md) 为准；功能细节见 [FEATURES.md](FEATURES.md)。
+> 交互手势与播放架构底线以 [UX_SPEC.md](UX_SPEC.md) 为准；功能清单见 [FEATURES.md](FEATURES.md)。
 
 ## 目录结构
 
@@ -47,23 +47,27 @@ app/src/main/java/io/github/roc9579/biliflow/
 
 ## 开发流程
 
-1. **需求与方案**：先记录到 `docs/需求方案.md`（按里程碑展开需求复述、交互设计、接口路线、风险与验证记录）；硬约束变更同步到 `docs/UX_SPEC.md`。
+1. **需求与方案**：交互以 `docs/UX_SPEC.md` 手势表为准；架构底线变更同步到 UX_SPEC §2。
 2. **实现**：按「数据层 → 播放器 → UI → 动效 / 视觉」分层改动，优先复用既有抽象与约定。
 3. **验证**：
    - `./gradlew assembleDebug testDebugUnitTest --offline` 确认编译与单测通过；
    - `adb install -r` 安装到真机，用 `adb exec-out screencap -p`、`uiautomator dump`、`logcat -s BiliFlowPlayback` 验证页面、控件坐标、播放日志与异常；
    - 检查 `logcat` 无 `FATAL EXCEPTION`，多页面与网络降级场景均可用。
-4. **版本与文档**：更新 `app/build.gradle.kts` 的 `versionCode` / `versionName`，同步 `README.md`、`docs/CHANGELOG.md`、`docs/需求方案.md` 与 `.workbuddy/memory/` 项目日志，如实记录验证范围与局限。
+4. **版本与文档**：更新 `app/build.gradle.kts` 的 `versionCode` / `versionName`，同步 `README.md` 与 `docs/CHANGELOG.md`，如实记录验证范围与局限。
 5. **提交**：主分支 `main`，中文提交信息；本机 `.githooks/pre-commit` 会在提交前拦截疑似 Cookie / 密钥内容（通过 `git config core.hooksPath .githooks` 启用）。仓库只保存公开代码与文档，不保存账号凭据、Cookie、本地配置或签名密钥。
 6. **在线发版**：见 [RELEASE.md](RELEASE.md)。
 
-## 真机观测（v0.20.0）
+## 真机观测
 
 ```bash
 # 活跃 ExoPlayer 数 / 预载启停 / 抓帧耗时 / 切页到首帧耗时
 adb logcat -c && adb logcat -s BiliFlowPlayback
-# 设备分级与预载强度覆盖（0 自动 / 1 低端 / 2 中端 / 3 高端，改后重启应用）
-# SettingsStore.preloadTierOverride 默认 0；真机对比低端档时可写入 shared_prefs 的 preload_tier_override
+# 应用内帧指标（vsync 去重 + 自适应基线，每 10s 汇总一次）
+adb logcat -s BiliFlowPerf
+# 系统帧统计：Janky / P90 / P95 / P99 / Slow UI / Slow draw
+adb shell dumpsys gfxinfo io.github.roc9579.biliflow
 # 解码器实例数（与日志中的 players 数对照）
 adb shell dumpsys media.codec | grep -c "decoder"
+# 设备分级与预载强度覆盖（0 自动 / 1 低端 / 2 中端 / 3 高端，改后重启应用）
+# SettingsStore.preloadTierOverride 默认 0；真机对比低端档时可写入 shared_prefs 的 preload_tier_override
 ```
