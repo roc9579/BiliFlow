@@ -122,10 +122,9 @@ fun VideoPlaceholder(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    // 低 / 中端关闭全屏 RenderEffect 模糊（GPU 开销大），改用低分辨率封面自然虚化
-                    .then(
-                        if (soft && activeTuning.softBlurEnabled) Modifier.blur(18.dp) else Modifier
-                    )
+                    // 性能（v0.30.0）：占位不再使用整屏 Modifier.blur（RenderEffect 离屏层）——
+                    // 封面本身已按设备分级降采样进内存，再叠一层整屏模糊会在切源动画首帧重建离屏层；
+                    // 柔和氛围由下方压暗叠层实现，不再额外消耗 GPU。
             )
             Box(
                 modifier = Modifier

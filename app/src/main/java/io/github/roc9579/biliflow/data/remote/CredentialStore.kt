@@ -23,6 +23,36 @@ class CredentialStore(context: Context) {
 
     private val keyStore: KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
+    /**
+     * 明文凭据内存缓存（v0.30.0 帧预算关键修复）：
+     * Android Keystore 的 AES-GCM 解密是一次 binder + TEE 调用，实测单次可达数十至 300ms。
+     * 此前 [isLoggedIn] / [mid] / [cookieHeader] 每次调用都现场解密——组合期（FeedScreen 顶部
+     * `activeRepository.isLoggedIn`）与播放器主线程 `httpFactory()` → `cookieHeader()`（一次 5 个 key）
+     * 都会同步撞上 Keystore，直接造成过半页 / 切源时 100–300ms 的主线程长任务（Slow UI thread / 掉帧）。
+     * 现在：后台线程预热一次把密文解密进内存，之后全部读 [cache]；写入 / 退出同步更新缓存。
+     */
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var loaded = false
+    private val loadLock = Any()
+
+    init {
+        // 后台线程预热：避免首次组合 / 首次请求在主线程触发 Keystore 解密
+        Thread({ runCatching { ensureLoaded() } }, "BiliFlowCredPreload").apply { isDaemon = true }.start()
+    }
+
+    private fun ensureLoaded() {
+        if (loaded) return
+        synchronized(loadLock) {
+            if (loaded) return
+            for (key in KNOWN_KEYS) {
+                decrypt(prefs.getString(key, null))?.takeIf { it.isNotEmpty() }?.let { cache[key] = it }
+            }
+            loaded = true
+        }
+    }
+
     private fun secretKey(): SecretKey {
         (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey?.let { return it }
         val spec = KeyGenParameterSpec.Builder(
@@ -66,9 +96,14 @@ class CredentialStore(context: Context) {
 
     private fun put(key: String, value: String) {
         prefs.edit().putString(key, encrypt(value)).apply()
+        // 同步更新内存缓存，后续读不再走 Keystore 解密
+        if (value.isEmpty()) cache.remove(key) else cache[key] = value
     }
 
-    private fun get(key: String): String? = decrypt(prefs.getString(key, null))
+    private fun get(key: String): String? {
+        ensureLoaded()
+        return cache[key]
+    }
 
     fun saveBuvid(buvid3: String, buvid4: String) {
         if (buvid3.isNotEmpty()) put("buvid3", buvid3)
@@ -107,14 +142,19 @@ class CredentialStore(context: Context) {
             .remove("bili_jct")
             .remove("DedeUserID")
             .apply()
+        cache.remove("SESSDATA")
+        cache.remove("bili_jct")
+        cache.remove("DedeUserID")
     }
 
     fun clear() {
         prefs.edit().clear().apply()
+        cache.clear()
     }
 
     private companion object {
         const val ALIAS = "biliflow_credential_key"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
+        val KNOWN_KEYS = listOf("buvid3", "buvid4", "DedeUserID", "SESSDATA", "bili_jct")
     }
 }

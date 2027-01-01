@@ -10,6 +10,12 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asComposeRenderEffect
 
 /**
+ * 【v0.30.0 起已弃用，不再接入渲染路径】
+ * 原因：该效果必须挂在整块主视频容器（全屏 1440×3200）上，每个像素执行 6 次圆角矩形 SDF + 3 次
+ * content.eval，静止播放时持续占用 GPU，转场开始/结束时挂载与摘除还会重建离屏层，是帧率主要瓶颈。
+ * 视频之上的玻璃控件已改用 LiquidGlassSurface 的静态半透明材质 + rim 高光近似；
+ * 保留本文件仅作历史记录，新代码禁止再把它挂到视频层或任何全屏图层。
+ *
  * 苹果 Liquid Glass 的边缘光学折射近似：
  * 对玻璃圆角矩形边界内侧一条窄带做 SDF 梯度位移采样，使背后画面沿边缘产生透镜弯曲，
  * 并带轻微 RGB 色散；中心区域保持高透不变形。

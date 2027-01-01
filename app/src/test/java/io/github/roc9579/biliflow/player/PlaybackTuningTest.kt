@@ -60,10 +60,27 @@ class PlaybackTuningTest {
         assertFalse(tuning.softBlurEnabled)
         assertTrue(tuning.coverTargetHeightPx <= 2400 / 4)
         assertTrue(tuning.coverTargetHeightPx <= 480)
-        // 预载缓冲上限收紧到 8s，低于高端 16s；低端水位门槛（8s 启动 / 3s 停）低于中高端
-        assertTrue(tuning.preloadMaxBufferMs <= 8_000)
+        // 预载缓冲上限收紧到 2s（单条约 800KB–1.5MB），远低于主槽位上限；低端水位门槛（8s 启动 / 3s 停）
+        assertTrue(tuning.preloadMaxBufferMs <= 2_000)
         assertTrue(tuning.preloadMinBufferedAheadMs <= 8_000)
         assertTrue(tuning.preloadStopAheadMs < tuning.preloadMinBufferedAheadMs)
+    }
+
+    @Test
+    fun `role based buffers keep main above preload gate and aux slots short`() {
+        // v0.30.0：主槽位缓冲上限高于 15s 预载启动水位（否则预载门控永远不满足）；
+        // 预览 / 待命槽位只保留 2s 前方缓冲，首帧后停载。
+        val mid = DeviceTuning.buildTuning(DeviceTier.MID, 256, false, 2400)
+        assertTrue(mid.mainMaxBufferMs >= mid.preloadMinBufferedAheadMs)
+        assertTrue(mid.mainMaxBufferMs <= 25_000)
+        assertEquals(2_000, mid.auxMaxBufferMs)
+        assertTrue(mid.preloadMaxBufferMs <= 3_000)
+        val high = DeviceTuning.buildTuning(DeviceTier.HIGH, 512, false, 2400)
+        assertTrue(high.mainMaxBufferMs >= high.preloadMinBufferedAheadMs)
+        assertTrue(high.mainMaxBufferMs <= 25_000)
+        assertEquals(2_000, high.auxMaxBufferMs)
+        val low = DeviceTuning.buildTuning(DeviceTier.LOW, 128, true, 2400)
+        assertTrue(low.mainMaxBufferMs >= low.preloadMinBufferedAheadMs)
     }
 
     @Test

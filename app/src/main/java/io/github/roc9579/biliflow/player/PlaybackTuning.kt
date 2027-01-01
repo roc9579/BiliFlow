@@ -36,9 +36,22 @@ data class PlaybackTuning(
      * 每个待命槽位静音暂停在已解码首帧，切源时与主槽位直接角色互换，不 setMediaSource / 不 prepare。
      */
     val standbySlots: Int = 0,
-    /** 预载 Player 的 LoadControl 缓冲上下限（毫秒）：低端收紧，避免抢占主播放器带宽与 IO。 */
+    /** 预载 Player 的 LoadControl 缓冲上下限（毫秒）：按短视频 800KB–1.5MB 预算收紧，避免抢当前带宽。 */
     val preloadMinBufferMs: Int,
     val preloadMaxBufferMs: Int,
+    /**
+     * 主槽位缓冲上限（毫秒，v0.30.0）：默认 LoadControl 上限 50s 过大——主播放器会持续拉流占带宽、
+     * 把 256MB 磁盘缓存刷掉，也挤占待命 / 预览槽位的起播带宽。压到 12–25s，仍满足 15s 预载水位。
+     */
+    val mainMaxBufferMs: Int = 20_000,
+    /** 主槽位起播缓冲阈值（毫秒）：bufferForPlayback，越小起播越快。 */
+    val mainBufferForPlaybackMs: Int = 1_500,
+    /**
+     * 预览 / 保留 / 来源待命槽位缓冲上限（毫秒，v0.30.0）：只用于首帧预解码与短时预览，
+     * 首帧渲染后 pause() 即停载（RoleLoadControl 在 playWhenReady=false 时返回 false）；
+     * 播放中只维持 2s 前方缓冲。不再允许每个待命槽位各自缓冲到 50s。
+     */
+    val auxMaxBufferMs: Int = 2_000,
     /** 主播放器前方缓冲达到该水位（≥）才允许启动预载，避免起播阶段与预载抢带宽。 */
     val preloadMinBufferedAheadMs: Long,
     /** 主播放器前方缓冲低于该水位（<）时立即停掉正在运行的预载，把带宽全部还给当前视频。 */
@@ -133,8 +146,11 @@ object DeviceTuning {
                 // 低端机只用主槽位：禁用下一张预览、上一张保留与来源待命槽位（省解码器与内存）
                 previewSlots = 0,
                 standbySlots = 0,
-                preloadMinBufferMs = 6_000,
-                preloadMaxBufferMs = 8_000,
+                preloadMinBufferMs = 1_000,
+                preloadMaxBufferMs = 2_000,
+                mainMaxBufferMs = 12_000,
+                mainBufferForPlaybackMs = 1_500,
+                auxMaxBufferMs = 2_000,
                 // 低端机缓冲水位门槛更低（8s 启动 / 3s 立即停），必要时预载一路都不跑
                 preloadMinBufferedAheadMs = 8_000L,
                 preloadStopAheadMs = 3_000L,
@@ -157,8 +173,11 @@ object DeviceTuning {
                 // 中端启用预览 + 保留 + 两个来源待命槽位（三张来源卡片常驻已解码首帧，切源零重载）
                 previewSlots = 2,
                 standbySlots = 2,
-                preloadMinBufferMs = 8_000,
-                preloadMaxBufferMs = 12_000,
+                preloadMinBufferMs = 1_500,
+                preloadMaxBufferMs = 3_000,
+                mainMaxBufferMs = 20_000,
+                mainBufferForPlaybackMs = 1_500,
+                auxMaxBufferMs = 2_000,
                 // 中端：当前视频前方缓冲 ≥15s 才启动预载，<5s 立即停
                 preloadMinBufferedAheadMs = 15_000L,
                 preloadStopAheadMs = 5_000L,
@@ -180,8 +199,11 @@ object DeviceTuning {
                 preloadSlots = 1,
                 previewSlots = 2,
                 standbySlots = 2,
-                preloadMinBufferMs = 12_000,
-                preloadMaxBufferMs = 16_000,
+                preloadMinBufferMs = 1_500,
+                preloadMaxBufferMs = 3_000,
+                mainMaxBufferMs = 25_000,
+                mainBufferForPlaybackMs = 2_000,
+                auxMaxBufferMs = 2_000,
                 // 高端：同样 ≥15s 启动、<5s 立即停，不抢当前视频带宽
                 preloadMinBufferedAheadMs = 15_000L,
                 preloadStopAheadMs = 5_000L,

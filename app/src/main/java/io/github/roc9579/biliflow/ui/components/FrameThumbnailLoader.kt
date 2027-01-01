@@ -6,6 +6,7 @@ import android.media.MediaMetadataRetriever
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -111,5 +112,15 @@ class FrameThumbnailLoader(private val url: String) {
         failed = false
         runCatching { sourceExecutor.shutdownNow() }
         cache.evictAll()
+    }
+
+    /**
+     * 异步释放（v0.30.0）：进度条切视频 / 换页时 onDispose 在组合阶段运行于主线程，
+     * MediaMetadataRetriever.release() 为原生销毁调用，直接同步释放会阻塞 UI 帧。
+     */
+    fun releaseAsync() {
+        runCatching {
+            CoroutineScope(Dispatchers.IO).launch { release() }
+        }
     }
 }

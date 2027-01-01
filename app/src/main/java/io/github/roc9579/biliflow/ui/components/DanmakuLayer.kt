@@ -1,18 +1,19 @@
 package io.github.roc9579.biliflow.ui.components
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
@@ -40,7 +41,8 @@ import io.github.roc9579.biliflow.data.model.DanmakuItem
  * - 滚动 / 顶部 / 底部三类弹幕分轨道排布，同轨按「不追尾」间隔投放，超出轨道数即限制密度；
  * - 位置来自播放器的当前进度，暂停时弹幕同步静止，循环播放时自然重播；
  * - 左右与上下边缘使用遮罩柔和渐隐，不再叠加整块底色或底部装饰线；
- * - 用 rememberInfiniteTransition 只在绘制阶段驱动重绘，避免每帧重组。
+ * - 播放中由帧时钟逐帧驱动重绘（只在绘制阶段读帧计数，不触发重组）；暂停 / 缓冲时停止帧回调，
+ *   不再像常驻 infiniteRepeatable 那样在暂停时也每帧空转重绘。
  */
 @Composable
 fun DanmakuLayer(
@@ -51,21 +53,21 @@ fun DanmakuLayer(
     opacity: Float = 0.9f,
     blockLevel: Int = 0,
     blockWords: List<String> = emptyList(),
+    /** 是否正在播放：为 true 时逐帧重绘让弹幕滚动；暂停 / 缓冲时停止帧回调，弹幕静止且零绘制开销 */
+    playing: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     if (!enabled || items.isEmpty()) return
     val density = LocalDensity.current
     val textMeasurer = rememberTextMeasurer()
-    // 每帧读一次动画值建立绘制依赖；真正的节奏仍由播放进度决定
-    val frame by rememberInfiniteTransition(label = "danmaku frame").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "danmaku tick"
-    )
+    // 帧时钟：只在 Canvas 绘制阶段读取，逐帧失效重绘而不触发重组
+    var frameTick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(playing) {
+        if (!playing) return@LaunchedEffect
+        while (true) {
+            withFrameNanos { frameTick++ }
+        }
+    }
     BoxWithConstraints(modifier = modifier) {
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
@@ -74,8 +76,23 @@ fun DanmakuLayer(
         val topPaddingPx = if (lanes > 0) 0f else with(density) { 8.dp.toPx() }
         val bottomPaddingPx = if (lanes > 0) 0f else with(density) { 10.dp.toPx() }
         val laneCount = if (lanes > 0) lanes else ((heightPx * 0.62f) / laneHeightPx).toInt().coerceIn(1, 12)
-        val prepared = remember(items, widthPx, heightPx, laneCount, blockLevel, blockWords) {
-            prepare(items, widthPx, laneCount, laneHeightPx, textMeasurer, density, blockLevel, blockWords)
+        // v0.30.0：弹幕文本测量与轨道分配（对几千条弹幕逐条 TextMeasurer.measure，首次可达数十至数百 ms）
+        // 不能在组合期同步跑在主线程——切到新视频时会把落定帧直接顶出 16.7ms 预算，表现为 "Slow UI thread"。
+        // 改为在后台线程执行，准备好之前先不画弹幕，就绪后一次绘制。
+        val prepared by produceState(
+            initialValue = emptyList<PreparedDanmaku>(),
+            items,
+            widthPx,
+            heightPx,
+            laneCount,
+            blockLevel,
+            blockWords
+        ) {
+            value = withContext(Dispatchers.Default) {
+                runCatching {
+                    prepare(items, widthPx, laneCount, laneHeightPx, textMeasurer, density, blockLevel, blockWords)
+                }.getOrDefault(emptyList())
+            }
         }
         Canvas(
             modifier = Modifier
@@ -105,7 +122,7 @@ fun DanmakuLayer(
                     )
                 }
         ) {
-            val redrawTick = frame
+            frameTick
             val nowSec = positionMs() / 1000f
             for (item in prepared) {
                 val elapsed = nowSec - item.timeSec

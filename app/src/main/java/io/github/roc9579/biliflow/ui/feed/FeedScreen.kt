@@ -21,8 +21,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -43,6 +43,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -88,6 +90,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -136,7 +139,6 @@ import io.github.roc9579.biliflow.ui.components.DanmakuLayer
 import io.github.roc9579.biliflow.ui.components.LiquidGlassSurface
 import io.github.roc9579.biliflow.ui.components.LoadingDots
 import io.github.roc9579.biliflow.ui.components.VideoPlaceholder
-import io.github.roc9579.biliflow.ui.components.rememberGlassRefractionEffect
 import io.github.roc9579.biliflow.ui.components.VideoProgressBar
 import io.github.roc9579.biliflow.ui.components.formatDurationMs
 import io.github.roc9579.biliflow.ui.account.AccountSheet
@@ -187,7 +189,6 @@ fun FeedScreen(
     // 显式播放状态机：UI 只读 ViewModel 的 PlayState，不再用组合布尔标志推断播放态
     val playState by vm.state.collectAsState()
     val rawPlaybackState by vm.rawState.collectAsState()
-    val progress by controller.progress.collectAsState()
     /** 本次加载的新视频真实宽高比（0 = 尚未回调）；只用于校准布局，不直接驱动排版 */
     val loadAspect by controller.loadAspect.collectAsState()
     val firstFrameReady by controller.firstFrameRendered.collectAsState()
@@ -213,28 +214,34 @@ fun FeedScreen(
     var pendingPage by remember { mutableStateOf<Int?>(null) }
     // UX_SPEC §3「播放提前」：手指拖动跨过半页即把播放目标切到下一页（未抬手就起播），
     // 不等 settledPage；惯性阶段只认最终落定页，避免 fling 经过中间页时误加载。
-    // 页面背景 / 占位等视觉仍以 settledPage 为稳定页，拖动过程画面保持连续不跳变。
-    val pagerDragged by pagerState.interactionSource.collectIsDraggedAsState()
+    // 帧预算（v0.30.0）：拖动状态 / 分页状态全部在 snapshotFlow 协程里观察，不在组合期读取
+    // （combine collectIsDraggedAsState + LaunchedEffect key 会让根作用域在每次按下 / 过半页时重组）。
     var playbackPage by remember { mutableIntStateOf(0) }
-    LaunchedEffect(pagerState, pagerDragged) {
+    LaunchedEffect(pagerState) {
+        var dragged = false
+        launch {
+            pagerState.interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is DragInteraction.Start -> dragged = true
+                    is DragInteraction.Stop, is DragInteraction.Cancel -> dragged = false
+                    else -> Unit
+                }
+            }
+        }
         snapshotFlow {
             Triple(pagerState.isScrollInProgress, pagerState.settledPage, pagerState.currentPage)
         }.collect { (scrolling, settled, current) ->
             if (!scrolling) {
                 playbackPage = settled
-            } else if (pagerDragged && current != playbackPage) {
+            } else if (dragged && current != playbackPage) {
                 playbackPage = current
             }
         }
     }
     val currentPage = (pendingPage ?: playbackPage).coerceIn(0, (feedItems.size - 1).coerceAtLeast(0))
     val currentVideo = feedItems.getOrNull(currentPage)
-    /**
-     * 视觉页（「哪一页由共享视频层负责」）：与 Pager 的 currentPage 同步，跨过半页即切到新页，
-     * 使共享视频层的位置（-currentPageOffsetFraction * h）与该页在 Pager 轨道上的自然位置一致，
-     * 落定前后不会出现「旧页内容 + 新页位移」的错位或跳变。切源定位期间以 pendingPage 优先。
-     */
-    val visualPage = (pendingPage ?: pagerState.currentPage).coerceIn(0, (feedItems.size - 1).coerceAtLeast(0))
+    // 视觉页（「哪一页由共享视频层负责」）在分页内容 lambda 内计算（见 VerticalPager），
+    // 避免在根作用域读取 pagerState.currentPage 导致跨过半页时整屏重组。
     var isLoading by remember { mutableStateOf(false) }
     var loadedPage by remember { mutableStateOf(1) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -274,6 +281,9 @@ fun FeedScreen(
     var sourceDragDir by remember { mutableIntStateOf(0) }
     var sourceDragProgress by remember { mutableFloatStateOf(0f) }
     var sourceDragSwitching by remember { mutableStateOf(false) }
+    /** 松手瞬间的水平速度（px/s）与轨道宽度：交接给切源弹簧作初速度，跟手不「先停再动」 */
+    var sourceDragVelocity by remember { mutableFloatStateOf(0f) }
+    var sourceDragWidthPx by remember { mutableFloatStateOf(0f) }
     /** 预览层负责的页索引（通常是 settledPage + 1）：主播放器接管当前页后才前移 */
     var previewPage by remember { mutableIntStateOf(1) }
     var feedSwitching by remember { mutableStateOf(false) }
@@ -679,6 +689,7 @@ fun FeedScreen(
     val sourceSwipeModifier = Modifier.pointerInput(source, activeRepository.isLoggedIn) {
         val widthPx = size.width.toFloat().coerceAtLeast(1f)
         awaitEachGesture {
+            val velocityTracker = VelocityTracker()
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             if (!canSwipeSource) return@awaitEachGesture
             var decided = 0
@@ -689,22 +700,27 @@ fun FeedScreen(
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                velocityTracker.addPosition(change.uptimeMillis, change.position)
                 if (!change.pressed) {
                     if (decided == 1 && target != null) {
                         val progress = abs(lastDx) / widthPx
                         val elapsed = (SystemClock.uptimeMillis() - startedAt).coerceAtLeast(1L)
                         val speed = lastDx * 1000f / elapsed
+                        val releaseVx = runCatching { velocityTracker.calculateVelocity().x }.getOrDefault(0f)
                         if (progress > 0.22f || abs(speed) > 680f) {
-                            // 松手过阈值：冻结当前位置，交给 selectSource → feedEnter 从当前进度接续
+                            // 松手过阈值：冻结当前位置，交给 selectSource → feedEnter 从当前进度与速度接续
                             sourceDragProgress = progress.coerceIn(0f, 1f)
+                            sourceDragVelocity = releaseVx
+                            sourceDragWidthPx = widthPx
                             sourceDragTarget = target
                             sourceDragDir = dir
                             sourceDragSwitching = true
                             selectSource(target)
                         } else {
+                            // 未过阈值：回弹把松手速度交接给弹簧，方向连贯、不「先停住再弹回」
                             scope.launch {
                                 val anim = Animatable(sourceDragPx)
-                                anim.animateTo(0f, IosMotion.TabSpring) { sourceDragPx = value }
+                                anim.animateTo(0f, IosMotion.TabSpring, initialVelocity = releaseVx) { sourceDragPx = value }
                                 sourceDragTarget = null
                             }
                         }
@@ -810,7 +826,7 @@ fun FeedScreen(
                                                 controller.warmCache(
                                                     streams = streams,
                                                     cacheKey = cacheKey,
-                                                    maxBytes = 1_800_000L
+                                                    maxBytes = 1_000_000L
                                                 )
                                                 val grabbedFrame = grabFirstFrame(first, streams) ?: firstFrames[first.id]
                                                 // 常驻待命槽位：把另外两张来源卡片的当前视频预解码到首帧并静音暂停，
@@ -1102,14 +1118,18 @@ fun FeedScreen(
                 // 回到卡片不播虚化占位：视频层直接用卡片离开瞬间的画面帧接管，首帧就绪后无缝接上
                 sourceSwitchPlaceholder = card == null
                 // 横向跟手拖动松手后接续：新页从「当前拖动进度」继续滑入，不回到 1 重新开始
-                val dragSeed = if (sourceDragSwitching) sourceDragProgress else 0f
+                val startedByDrag = sourceDragSwitching
+                val dragVx = if (startedByDrag) sourceDragVelocity else 0f
+                val dragWidth = sourceDragWidthPx
+                val dragSeed = if (startedByDrag) sourceDragProgress else 0f
                 transitionFromSource = previousSource
                 feedEnter.snapTo(1f - dragSeed)
-                if (sourceDragSwitching) {
+                if (startedByDrag) {
                     sourceDragSwitching = false
                     sourceDragTarget = null
                     sourceDragDir = 0
                     sourceDragProgress = 0f
+                    sourceDragVelocity = 0f
                     sourceDragPx = 0f
                 }
                 // 把离开时的画面帧登记到目标视频：切回瞬间显示「离开时那一帧」，
@@ -1144,8 +1164,14 @@ fun FeedScreen(
                         }
                     }
                 }
-                // 使用与顶部胶囊同一条物理弹簧曲线推入，可随时被再次切换打断
-                feedEnter.animateTo(0f, IosMotion.TabSpring)
+                // 使用与顶部胶囊同一条物理弹簧曲线推入，可随时被再次切换打断；
+                // 松手速度交接给弹簧（enter 为 0..1 进度，位移 = feedDir * enter * width）
+                val enterVelocity = if (startedByDrag && dragWidth > 0f && feedDir != 0) {
+                    dragVx / (feedDir * dragWidth)
+                } else {
+                    0f
+                }
+                feedEnter.animateTo(0f, IosMotion.TabSpring, initialVelocity = enterVelocity)
             } else {
                 frameDeferred.cancel()
                 showOutgoingBackdrop = false
@@ -1187,7 +1213,6 @@ fun FeedScreen(
     var sheetDragPx by remember { mutableFloatStateOf(0f) }
     // 长按下滑锁定的实时进度 0..1，驱动右下角速度按钮的圆环动画
     var lockProgress by remember { mutableFloatStateOf(0f) }
-    var glassRects by remember { mutableStateOf(List(6) { Rect.Zero }) }
     // 清晰度档位已在上方声明（切源角色互换同步使用）；0 表示自动，档位列表只来自 playurl 的 support_formats
     var showQualityPicker by remember { mutableStateOf(false) }
     /** 唤出合并面板的简介页签：与评论区互斥，并收起画质档位弹层（原视频详情面板入口） */
@@ -1243,18 +1268,9 @@ fun FeedScreen(
         }
         pendingDrawerAfterPush = false
     }
-    // 任一全屏转场 / 滑动 / 评论区形变进行中：暂停较重的 AGSL 折射渲染并冻结玻璃位置采集，
-    // 避免转场期间每帧重建 RenderEffect 与频繁重组导致掉帧
-    val visualEffectsIdle by remember {
-        derivedStateOf {
-            !feedSwitching &&
-                pushFractionState.value < 0.002f &&
-                drawerFractionState.value < 0.002f &&
-                sheetFractionState.value < 0.002f &&
-                feedEnter.value < 0.002f &&
-                !pagerState.isScrollInProgress
-        }
-    }
+    // 性能约束（v0.30.0）：主视频层不再挂整屏 AGSL 折射 RenderEffect——整屏运行时着色器
+    // 在 1440p 屏上每帧对整块画面做 SDF + 三次采样，且转场开始/结束时挂载与摘除会重建离屏层。
+    // 玻璃控件改为静态半透明材质（LiquidGlassSurface 已去掉投影），帧预算全部还给视频与动画。
 
     // 任何遮挡视频的大页面（抽屉 / 设置 / 关于 / 搜索 / 账号 / 发弹幕 / 作者页）
     // 打开时立即暂停播放并在页面打开期间持续保持暂停；返回后由用户主动点击播放（不自动续播）
@@ -1280,7 +1296,8 @@ fun FeedScreen(
             overlayFreeze = false
         }
     }
-    val overlayFreezeAlpha by animateFloatAsState(
+    // 冻结帧淡入淡出进度：只在图层属性阶段读取（overlayFreezeAlphaState.value），组合期不订阅
+    val overlayFreezeAlphaState = animateFloatAsState(
         targetValue = if (overlayFreeze) 1f else 0f,
         animationSpec = tween(220),
         label = "overlayFreeze"
@@ -1318,14 +1335,6 @@ fun FeedScreen(
             }
             if (currentPage + 1 >= feedItems.size && !isLoading) loadPage(loadedPage + 1, reset = false)
             if (currentPage + 1 < feedItems.size) pagerState.animateScrollToPage(currentPage + 1)
-        }
-    }
-
-    fun updateGlassRect(index: Int, rect: Rect) {
-        // 转场 / 滑动期间子控件 bounds 每帧都在变，冻结采集避免每帧更新状态并重建折射 shader
-        if (!visualEffectsIdle) return
-        if (glassRects[index] != rect) {
-            glassRects = glassRects.toMutableList().also { it[index] = rect }
         }
     }
 
@@ -1635,24 +1644,44 @@ fun FeedScreen(
         )
     }
 
-    // 手指拖过半页（currentPage 已切到预览页）：预览层从首帧起播，画面跟手动起来
-    LaunchedEffect(pagerState.currentPage, pagerState.settledPage, previewVideo?.id) {
-        val pv = previewVideo ?: return@LaunchedEffect
-        if (pagerState.currentPage != pagerState.settledPage && controller.previewVideoId == pv.id) {
-            controller.resumePreview()
-        }
-    }
-
-    // 预览层前移时机：它负责的页被主播放器接管（主层首帧就绪）后才移到下一页；
-    // 在此之前预览层继续显示已落定页的实时画面，避免落定瞬间退回占位。
+    // 预览层接管与起播（v0.30.0 改为 snapshotFlow 驱动，不在组合期读 pagerState.currentPage /
+    // settledPage —— LaunchedEffect 的 key 读取同样会在过半页 / 落定时让根作用域重组）：
+    // - 手指拖过半页（currentPage 已切到预览页）且预览槽位已承载该视频：预览层从首帧起播，画面跟手动起来；
+    // - 落定页被主播放器接管（mainPageReady）后，预览页前移到下一页，继续为再下一条预解码首帧。
     val mainPageReady = firstFrameReady && controller.firstFrameRendered.value &&
         playbackVideoId == currentVideo?.id
-    LaunchedEffect(pagerState.settledPage, mainPageReady, feedItems.size, feedSwitching) {
-        if (feedSwitching) return@LaunchedEffect
-        val next = pagerState.settledPage + 1
-        if (previewPage == next) return@LaunchedEffect
-        if (previewPage == pagerState.settledPage && !mainPageReady) return@LaunchedEffect
-        previewPage = next
+    LaunchedEffect(pagerState) {
+        // 所有字段都在 snapshotFlow 内用同一快照读取（不再经 rememberUpdatedState——那会在落定瞬间
+        // 读到上一页的 mainReady=true，把 previewPage 提前推进到下一页、抢走刚换上的目标槽位，
+        // 导致本应 1–3ms 的角色互换退化成主槽位 400ms+ 重载）。
+        snapshotFlow {
+            val current = pagerState.currentPage
+            val settled = pagerState.settledPage
+            val items = feedItems
+            val pageNow = (pendingPage ?: playbackPage).coerceIn(0, (items.size - 1).coerceAtLeast(0))
+            val videoIdNow = items.getOrNull(pageNow)?.id
+            val mainReadyNow = firstFrameReady && controller.firstFrameRendered.value &&
+                playbackVideoId == videoIdNow
+            PreviewPagerSnapshot(
+                current = current,
+                settled = settled,
+                mainReady = mainReadyNow,
+                switching = feedSwitching,
+                previewId = items.getOrNull(previewPage)?.id,
+                previewPage = previewPage
+            )
+        }.collect { s ->
+            val pvId = s.previewId
+            if (pvId != null && s.current != s.settled && controller.previewVideoId == pvId) {
+                controller.resumePreview()
+            }
+            if (!s.switching) {
+                val next = s.settled + 1
+                if (s.previewPage != next && !(s.previewPage == s.settled && !s.mainReady)) {
+                    previewPage = next
+                }
+            }
+        }
     }
 
     /** 手动切档：重新请求同一 qn 的公开播放地址，并从当前进度续播，不跳回开头。 */
@@ -1669,7 +1698,7 @@ fun FeedScreen(
                 partCid = partCid,
                 speed = playbackSpeed,
                 qn = qn,
-                startPositionMs = progress.positionMs,
+                startPositionMs = controller.progress.value.positionMs,
                 title = video.title,
                 author = "@${video.author}",
                 cacheKeyPrefix = "${base.bvid}_${video.cid}"
@@ -1683,7 +1712,7 @@ fun FeedScreen(
                         streams = loaded.streams,
                         qualityQn = qn,
                         currentQn = loaded.streams.currentQn,
-                        positionMs = progress.positionMs
+                        positionMs = controller.progress.value.positionMs
                     )
                 }
             } else {
@@ -2140,19 +2169,12 @@ fun FeedScreen(
             fontWeight = FontWeight.Medium
         )
         val density = LocalDensity.current
-        val refractionEdgePx = with(density) { (w * 0.065f).toPx() }
-        val refractionStrengthPx = with(density) { (w * 0.032f).toPx() }
-        val refractionEffect = rememberGlassRefractionEffect(
-            rects = glassRects,
-            edgePx = refractionEdgePx,
-            strengthPx = refractionStrengthPx
-        )
+
+        // 面板 / 推入 / 抽屉弹簧进度只在 graphicsLayer / draw 阶段读取（见下方 .value），
+        // 组合期不读取，动画期间根作用域不再逐帧重组。
+
 
         // 与全屏页推入共用同一条弹簧曲线，保证页面位移与底层视差同起同止、可中断重定向
-        val pushFraction by pushFractionState
-        val drawerFraction by drawerFractionState
-        // 合并面板共用同一条视频上挤与控件淡出进度（切换简介 / 评论页签时保持不变）
-        val sheetFraction by sheetFractionState
 
         // 当前视频按真实宽高比在屏幕内的 fit 尺寸：横屏占满宽度居中，竖屏尽量大且不拉伸。
         // 比例来自 layoutAspect（切页时先取已知比例 / 沿用上一页，真实尺寸回调后校准），
@@ -2222,7 +2244,11 @@ fun FeedScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                // 动画进度一律在 graphicsLayer / draw 阶段读取（xxxFractionState.value），
+                // 组合期不读取 → 面板 / 抽屉 / 推入弹簧动画期间根作用域零重组
                 .graphicsLayer {
+                    val pushFraction = pushFractionState.value
+                    val drawerFraction = drawerFractionState.value
                     // 抽屉与个人内容页交接时以抽屉姿态为准，push 视差权重随抽屉展开衰减到 0，
                     // 避免 -0.30w 与 +0.06w 同时反向拉扯底层视频流露出黑色空隙
                     val pushWeight = pushFraction * (1f - drawerFraction)
@@ -2372,11 +2398,6 @@ fun FeedScreen(
                                     }
                                 }
                             }
-                            .then(
-                                if (isMainRole && refractionEffect != null && visualEffectsIdle) {
-                                    Modifier.graphicsLayer(clip = true, renderEffect = refractionEffect)
-                                } else Modifier
-                            )
                             // 主角色无画面时不铺黑底：透出下层旧页底图（切源过渡），有画面才恢复黑底
                             .background(
                                 if (isMainRole && !mainLayerHasFrame) Color.Transparent else Color.Black
@@ -2386,8 +2407,9 @@ fun FeedScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
+                                    // 面板展开上挤 / 下拉跟手：进度与位移均在图层属性阶段读取，不触发重组
+                                    val sheetFraction = sheetFractionState.value
                                     if (isMainRole && (sheetFraction > 0.001f || sheetDragPx > 0f)) {
-                                        // 面板展开时视频上挤；下拉面板时视频按手指位移同步下移（最多回到原位，不越过屏幕中心）
                                         translationY =
                                             (size.height * commentLayout.videoLiftFraction * sheetFraction + sheetDragPx)
                                                 .coerceAtMost(0f)
@@ -2432,8 +2454,9 @@ fun FeedScreen(
                                         )
                                     }
                                 }
-                                // 大页面遮挡期间冻结真实画面帧，抽屉 / 个人内容页退场时不露黑底
-                                if (isMainRole && overlayFreezeAlpha > 0.001f) {
+                                // 大页面遮挡期间冻结真实画面帧，抽屉 / 个人内容页退场时不露黑底；
+                                // 淡入淡出只在图层属性阶段读进度，避免组合期逐帧重组
+                                if (isMainRole) {
                                     val freezeFrame = currentVideo?.let { lastFrames[it.id] }
                                     if (freezeFrame != null) {
                                         Image(
@@ -2442,7 +2465,7 @@ fun FeedScreen(
                                             contentScale = ContentScale.Fit,
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .graphicsLayer { alpha = overlayFreezeAlpha }
+                                                .graphicsLayer { alpha = overlayFreezeAlphaState.value }
                                         )
                                     }
                                 }
@@ -2453,11 +2476,29 @@ fun FeedScreen(
             }
         }
 
+        // 页面上下压暗渐变（保证顶栏与左下文案可读）：brush 全部一致，remember 复用避免每页每次重组重建
+        val pageScrimBrush = remember {
+            Brush.verticalGradient(
+                0f to Color.Black.copy(alpha = 0.42f),
+                0.18f to Color.Transparent,
+                0.74f to Color.Transparent,
+                1f to Color.Black.copy(alpha = 0.52f)
+            )
+        }
+
         // 1. 分页层只承载透明手势区、相邻页封面、弹幕与交互 UI，绝不放 PlayerView
         VerticalPager(
             state = pagerState,
             // 预组合前后相邻页：滑到下一半时那一页的封面 / 冻结帧早已加载好，跟手即见画面
             beyondViewportPageCount = 1,
+            // 抖音式吸附手感：每次 fling 最多翻过 1 页、落定弹簧收紧（response≈0.256s, damping 0.9），
+            // 松手即咬合、不拖泥带水；参数集中在 IosMotion.PagerSnapSpring，改前改后可直接对比录屏
+            flingBehavior = PagerDefaults.flingBehavior(
+                state = pagerState,
+                pagerSnapDistance = PagerSnapDistance.atMost(1),
+                snapAnimationSpec = IosMotion.PagerSnapSpring,
+                snapPositionalThreshold = 0.5f
+            ),
             modifier = Modifier
                 .fillMaxSize()
                 // 推荐 / 关注 / 热门切换：新页带内容从目标方向整页推入覆盖旧页，不淡出、不缩放
@@ -2471,7 +2512,10 @@ fun FeedScreen(
             val currentVideo = feedItems.getOrNull(page)
             val isCurrentPage = page == currentPage
             // 视觉页：与共享视频层负责的页一致（跨过半页即切到新页），当前页透明透出共享视频层，
-            // 其余页用冻结帧 / 封面占位；落定前后同一页的身份不变，画面不跳
+            // 其余页用冻结帧 / 封面占位；落定前后同一页的身份不变，画面不跳。
+            // 在页面 lambda 内读取 pagerState.currentPage：只有可见页作用域随过半页更新，不波及根作用域。
+            val visualPage = (pendingPage ?: pagerState.currentPage)
+                .coerceIn(0, (feedItems.size - 1).coerceAtLeast(0))
             val isVisualPage = page == visualPage
             // 预览层已接管该页画面（预览页 + 预览首帧就绪）时，页内同样透明不画占位，透出下层预览视频
             val previewCoversPage = page == previewPage && previewVideo?.id != null &&
@@ -2482,14 +2526,7 @@ fun FeedScreen(
                     .fillMaxSize()
                     // 当前视觉页透明以透出下方共享 PlayerView；预览页透明以透出预览层；其余页黑底 + 占位
                     .background(if (hidesContent && !pipMode) Color.Transparent else Color.Black)
-                    .background(
-                        Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.42f),
-                            0.18f to Color.Transparent,
-                            0.74f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.52f)
-                        )
-                    )
+                    .background(pageScrimBrush)
             ) {
                 if (isVisualPage && !pipMode) {
                     // 弹幕区固定在「视频画面顶边之上」的黑边里，4 行完整高度始终不被压扁；
@@ -2504,6 +2541,7 @@ fun FeedScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
+                                val sheetFraction = sheetFractionState.value
                                 if (sheetFraction > 0.001f) {
                                     translationY = size.height * commentLayout.videoLiftFraction * sheetFraction
                                 }
@@ -2524,9 +2562,10 @@ fun FeedScreen(
                                 opacity = settings.danmakuOpacity,
                                 blockLevel = settings.danmakuBlockLevel,
                                 blockWords = remember(settings.revision) { settings.blockWords() },
+                                playing = rawPlaybackState == PlaybackState.Playing,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .graphicsLayer { alpha = (1f - sheetFraction).coerceIn(0f, 1f) }
+                                    .graphicsLayer { alpha = (1f - sheetFractionState.value).coerceIn(0f, 1f) }
                             )
                         }
                     }
@@ -2678,7 +2717,7 @@ fun FeedScreen(
                             .align(Alignment.BottomEnd)
                             // 层级高于展开简介的深色承托底，保证三连蓄力浮层不被遮住
                             .zIndex(1f)
-                            .graphicsLayer { alpha = 1f - sheetFraction }
+                            .graphicsLayer { alpha = 1f - sheetFractionState.value }
                             .navigationBarsPadding()
                             .padding(end = sidePadding, bottom = contentBottom - railShift)
                             // 列宽固定为统一按钮直径：四个圆心与右上角搜索按钮圆心、
@@ -2699,8 +2738,7 @@ fun FeedScreen(
                                             avatar = currentVideo?.authorAvatar.orEmpty()
                                         )
                                     },
-                                    onBounds = { if (isCurrentPage) updateGlassRect(1, it) },
-                                modifier = Modifier.size(controlSize)
+                                    modifier = Modifier.size(controlSize)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     // 头像加载中 / 失败 / 离线示例无头像时露出作者首字兜底
@@ -2735,7 +2773,6 @@ fun FeedScreen(
                                     onClick = { toggleLike() },
                                     onLongPress = { startTripleCharge() },
                                     highlighted = liked || tripleCharging,
-                                    onBounds = { if (isCurrentPage) updateGlassRect(2, it) },
                                     modifier = Modifier.size(controlSize)
                                 ) {
                                     Icon(
@@ -2796,7 +2833,6 @@ fun FeedScreen(
                             LiquidGlassSurface(
                                 shape = CircleShape,
                                 onClick = { openComments() },
-                                onBounds = { if (isCurrentPage) updateGlassRect(3, it) },
                                 modifier = Modifier.size(controlSize)
                             ) {
                                 Icon(
@@ -2845,7 +2881,6 @@ fun FeedScreen(
                                         playbackSpeed = SpeedOptions[nextIndex]
                                     },
                                     highlighted = playbackSpeed != 1f || speedLocked,
-                                    onBounds = { if (isCurrentPage) updateGlassRect(4, it) },
                                     modifier = Modifier.size(controlSize)
                                 ) {
                                     Text(
@@ -2877,7 +2912,7 @@ fun FeedScreen(
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .graphicsLayer { alpha = 1f - sheetFraction }
+                            .graphicsLayer { alpha = 1f - sheetFractionState.value }
                             .navigationBarsPadding()
                             .padding(
                                 start = sidePadding,
@@ -3055,7 +3090,7 @@ fun FeedScreen(
                                 onClick = { controller.togglePlay() },
                                 modifier = Modifier
                                     .align(Alignment.Center)
-                                    .graphicsLayer { alpha = 1f - sheetFraction }
+                                    .graphicsLayer { alpha = 1f - sheetFractionState.value }
                                     .size(playButtonSize)
                             ) {
                                 Icon(
@@ -3071,7 +3106,7 @@ fun FeedScreen(
                                 shape = RoundedCornerShape(BiliFlowTokens.CornerMedium),
                                 modifier = Modifier
                                     .align(Alignment.Center)
-                                    .graphicsLayer { alpha = 1f - sheetFraction }
+                                    .graphicsLayer { alpha = 1f - sheetFractionState.value }
                             ) {
                                 // 动态三点加载动画取代静态「缓冲中」文字
                                 LoadingDots(
@@ -3085,7 +3120,7 @@ fun FeedScreen(
                             fontSize = 12.sp,
                             modifier = Modifier
                                 .align(Alignment.Center)
-                                .graphicsLayer { alpha = 1f - sheetFraction }
+                                .graphicsLayer { alpha = 1f - sheetFractionState.value }
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null
@@ -3096,10 +3131,14 @@ fun FeedScreen(
                 }
 
                 // 10. 底部 B 站风格进度条（时间 / 缓冲 / 点击与拖动跳转）
+                // 进度提供器只在绘制 / 手势阶段读取 controller.progress.value，不订阅 StateFlow；
+                // 播放中由进度条内部帧回调逐帧重绘，外层页面不再因进度 5Hz 重组。
+                val progressProvider: () -> PlaybackProgress = remember { { controller.progress.value } }
                 VideoProgressBar(
-                    progress = if (isVisualPage) progress else PlaybackProgress(),
+                    progressProvider = if (isVisualPage) progressProvider else null,
                     onSeek = { controller.seekTo(it) },
                     boosted = isVisualPage && playbackSpeed != 1f,
+                    playing = isVisualPage && rawPlaybackState == PlaybackState.Playing,
                     // 长按精准调节：后台用当前视频流解帧做缩略图条与大图预览
                     videoUrl = if (isVisualPage) controller.currentVideoUrl else null,
                     onFinePreviewChange = { fine ->
@@ -3122,7 +3161,7 @@ fun FeedScreen(
                     horizontalPadding = sidePadding,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .graphicsLayer { alpha = 1f - sheetFraction }
+                        .graphicsLayer { alpha = 1f - sheetFractionState.value }
                         .navigationBarsPadding()
                         // 与屏幕最下方留出一段区域（抖音式），避开系统手势区
                         .padding(bottom = h * 0.030f)
@@ -3133,7 +3172,16 @@ fun FeedScreen(
         // 三张来源卡片横向跟手拖动 / 胶囊切换：相邻来源的待命槽位已把真实视频解码到首帧，
         // 这里叠加与原页面一致的文案与右侧栏（从 PageCardSnapshot 还原），于是滑入的是
         // 「视频 + 文案 + 右侧栏都已加载好的整页」，落定后与真实交互页 1:1 无缝衔接。
-        if (customFeed == null && controller.tuning.standbySlots > 0) {
+        // 来源卡片覆层只在「横拖 / 切源过渡」期间需要：平时它们位于屏外 ±1 屏，但仍会被每次根作用域
+        // 重组整体组合（每张卡 ~15 个玻璃控件 + 文案 + 进度条），拖慢竖滑与切源。用 derivedStateOf
+        // 仅在过渡开始 / 结束时翻转布尔值，过渡之外完全不参与组合。
+        val sourceCardTransitionActive by remember {
+            derivedStateOf {
+                feedSwitching || transitionFromSource != null || sourceDragTarget != null ||
+                    kotlin.math.abs(sourceDragPx) > 0.5f || feedEnter.value > 0.001f
+            }
+        }
+        if (customFeed == null && controller.tuning.standbySlots > 0 && sourceCardTransitionActive) {
             for (cardSource in FeedSource.entries) {
                 if (cardSource == source) continue
                 if (cardSource != transitionFromSource && abs(cardSource.ordinal - source.ordinal) != 1) continue
@@ -3228,7 +3276,7 @@ fun FeedScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { alpha = 1f - sheetFraction }
+                .graphicsLayer { alpha = 1f - sheetFractionState.value }
                 .statusBarsPadding()
                 .padding(horizontal = sidePadding, vertical = h * 0.012f),
             verticalAlignment = Alignment.CenterVertically,
@@ -3382,6 +3430,8 @@ fun FeedScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .drawBehind {
+                    val pushFraction = pushFractionState.value
+                    val drawerFraction = drawerFractionState.value
                     val pushWeight = pushFraction * (1f - drawerFraction)
                     drawRect(Color.Black.copy(alpha = 0.22f * pushWeight + 0.16f * drawerFraction))
                 }
@@ -3399,9 +3449,46 @@ fun FeedScreen(
             }
         }
 
+        // 可见性门控 + 延迟卸载（v0.30.0 帧预算）：
+        // 此前 VideoSheet / LibraryScreen / DrawerSheet 无条件参与每次根作用域重组——切页时 currentVideo
+        // 与回调参数变化会让整段重型面板组合体（几十个 lambda、上百个 remember / Effect）被重新执行，
+        // 是过半页 / 落定帧出现 100–200ms 主线程长任务（Slow UI thread）的主要来源。
+        // 改为「不可见时不入组合」；关闭后保留 450ms 让滑出弹簧播完再移出组合。
+        val sheetVisibleNow = showComments || captionExpanded
+        var sheetMounted by remember { mutableStateOf(false) }
+        LaunchedEffect(sheetVisibleNow) {
+            if (sheetVisibleNow) {
+                sheetMounted = true
+            } else {
+                kotlinx.coroutines.delay(450L)
+                sheetMounted = false
+            }
+        }
+        val libraryVisibleNow = showLibrary != null
+        var libraryMounted by remember { mutableStateOf(false) }
+        var lastLibrarySpec by remember { mutableStateOf<CustomFeedSpec>(CustomFeedSpec.History) }
+        LaunchedEffect(libraryVisibleNow) {
+            if (libraryVisibleNow) {
+                showLibrary?.let { lastLibrarySpec = it }
+                libraryMounted = true
+            } else {
+                kotlinx.coroutines.delay(450L)
+                libraryMounted = false
+            }
+        }
+        var drawerMounted by remember { mutableStateOf(false) }
+        LaunchedEffect(showDrawer) {
+            if (showDrawer) {
+                drawerMounted = true
+            } else {
+                kotlinx.coroutines.delay(450L)
+                drawerMounted = false
+            }
+        }
+
         // 合并面板：简介页签（原视频详情）+ 评论页签（原评论区），弹出入口各自打开对应页签，
         // 仍与画质面板互斥、共用同一套视频上挤弹簧、下拉关闭物理与暖粉近黑配色
-        if (currentVideo != null) {
+        if (currentVideo != null && (sheetVisibleNow || sheetMounted)) {
             val sheetVideo = currentVideo
             val meta = captionMeta[sheetVideo.id]
             val seasonId = meta?.seasonId ?: 0L
@@ -3410,7 +3497,7 @@ fun FeedScreen(
                 video = sheetVideo,
                 repository = activeRepository,
                 ownMid = credentials.mid(),
-                visible = showComments || captionExpanded,
+                visible = sheetVisibleNow,
                 tab = sheetTab,
                 onTabChange = { next ->
                     sheetTab = next
@@ -3611,41 +3698,45 @@ fun FeedScreen(
 
         // 11a-2. 历史 / 稍后再看 / 收藏夹：官方实时同步的有序视频卡片页，
         // 点击卡片再把有序列表带入沉浸式刷流并定位到该条
-        LibraryScreen(
-            visible = showLibrary != null,
-            spec = showLibrary ?: CustomFeedSpec.History,
-            repository = activeRepository,
-            // 从侧边栏进入：返回时回到侧边栏菜单（与设置 / 关于一致）
-            onDismiss = { closeLibraryToDrawer() },
-            onOpenVideo = { items, videoId, libPage ->
-                showLibrary?.let { openLibraryStream(it, items, videoId, libPage) }
-            }
-        )
+        if (libraryVisibleNow || libraryMounted) {
+            LibraryScreen(
+                visible = libraryVisibleNow,
+                spec = showLibrary ?: lastLibrarySpec,
+                repository = activeRepository,
+                // 从侧边栏进入：返回时回到侧边栏菜单（与设置 / 关于一致）
+                onDismiss = { closeLibraryToDrawer() },
+                onOpenVideo = { items, videoId, libPage ->
+                    showLibrary?.let { openLibraryStream(it, items, videoId, libPage) }
+                }
+            )
+        }
 
         // 11b. 左侧抽屉：左上菜单唤出，账号卡 / 个人内容入口 / 设置 / 关于
-        DrawerSheet(
-            visible = showDrawer,
-            profile = profile,
-            loggedIn = activeRepository.isLoggedIn,
-            settings = settings,
-            onDismiss = { showDrawer = false },
-            onOpenAccount = {
-                showDrawer = false
-                showAccountSheet = true
-            },
-            onSelectCustomFeed = { spec ->
-                if (spec in setOf(CustomFeedSpec.History, CustomFeedSpec.WatchLater, CustomFeedSpec.Favorites)) {
-                    // 个人内容先进入官方实时同步的有序卡片页，点击某条再进视频流
-                    showLibrary = spec
-                } else {
-                    openCustomFeed(spec)
+        if (showDrawer || drawerMounted) {
+            DrawerSheet(
+                visible = showDrawer,
+                profile = profile,
+                loggedIn = activeRepository.isLoggedIn,
+                settings = settings,
+                onDismiss = { showDrawer = false },
+                onOpenAccount = {
+                    showDrawer = false
+                    showAccountSheet = true
+                },
+                onSelectCustomFeed = { spec ->
+                    if (spec in setOf(CustomFeedSpec.History, CustomFeedSpec.WatchLater, CustomFeedSpec.Favorites)) {
+                        // 个人内容先进入官方实时同步的有序卡片页，点击某条再进视频流
+                        showLibrary = spec
+                    } else {
+                        openCustomFeed(spec)
+                    }
+                },
+                onSettingsChanged = {
+                    autoPlayNext = settings.autoPlayNext
+                    danmakuEnabled = settings.danmakuEnabled
                 }
-            },
-            onSettingsChanged = {
-                autoPlayNext = settings.autoPlayNext
-                danmakuEnabled = settings.danmakuEnabled
-            }
-        )
+            )
+        }
 
         // 8. 数据源状态提示（降级 / 登录 / 风控拦截），浮在所有页面之上，数秒后自动消失
         notice?.let { message ->
@@ -3950,3 +4041,13 @@ internal fun formatPublishDate(epochSec: Long): String {
         "MM-dd HH:mm" else "yyyy-MM-dd HH:mm"
     return java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA).format(date)
 }
+
+/** 预览层起播 / 前移所需的快照（在 snapshotFlow 中读取，避免组合期订阅 Pager 状态）。 */
+private data class PreviewPagerSnapshot(
+    val current: Int,
+    val settled: Int,
+    val mainReady: Boolean,
+    val switching: Boolean,
+    val previewId: String?,
+    val previewPage: Int
+)

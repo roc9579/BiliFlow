@@ -92,6 +92,12 @@ object IosMotion {
     /** 收起 / 退出（临界阻尼，响应 0.25s）。 */
     val ExitSpring: SpringSpec<Float> = spring(dampingRatio = DAMPING_EXIT, stiffness = stiffness(RESPONSE_EXIT))
 
+    /**
+     * 上下滑翻页吸附弹簧（v0.30.0 抖音式“快而稳”）：刚度 600（响应约 0.256s）、阻尼 0.9，
+     * 临界阻尼略欠一点点——落定干脆、无明显过冲，用户松手几乎立刻“咬”住目标页。
+     */
+    val PagerSnapSpring: SpringSpec<Float> = spring(dampingRatio = 0.9f, stiffness = 600f)
+
     /** 点赞弹跳（欠阻尼，带一点弹性）。 */
     val LikeSpring: SpringSpec<Float> = spring(dampingRatio = 0.46f, stiffness = 520f)
 

@@ -8,7 +8,13 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.source.TrackGroupArray
+import androidx.media3.exoplayer.trackselection.ExoTrackSelection
+import androidx.media3.exoplayer.upstream.Allocator
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -48,6 +54,74 @@ data class PlaybackProgress(
     val durationMs: Long = 0L,
     val bufferedMs: Long = 0L
 )
+
+/**
+ * 槽位角色化 LoadControl（v0.30.0 帧/带宽预算）：
+ * - 主槽位：min 4s / max [PlaybackTuning.mainMaxBufferMs]（12–25s，替代默认 50s）/ 起播 1.5–2s / 重缓冲 3s；
+ * - 辅助槽位（预览 / 保留 / 来源待命）：前方缓冲只保留 [PlaybackTuning.auxMaxBufferMs]（2s），
+ *   起播阈值 1s；**`playWhenReady=false` 时一律停载**——首帧渲染后 pause() 即拉闸，
+ *   不再像默认 50s 上限那样在后台继续把整条视频拉进缓存（5 路并发抢带宽 / 刷掉磁盘缓存）。
+ * 角色互换只改 [mainRole]（volatile 标记），不重建 LoadControl / ExoPlayer。
+ * 恢复操作：若停载导致起播变慢，只需调大对应档位的 max 缓冲值，不改任何调用方。
+ */
+private class SlotLoadControl(tuning: PlaybackTuning) : LoadControl {
+    private val auxMaxUs = tuning.auxMaxBufferMs.coerceAtLeast(1_000) * 1_000L
+    private val auxStartUs = 1_000L * 1_000L
+    private val delegate: DefaultLoadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            4_000,
+            tuning.mainMaxBufferMs.coerceAtLeast(8_000),
+            tuning.mainBufferForPlaybackMs.coerceAtLeast(500),
+            3_000
+        )
+        .build()
+
+    @Volatile
+    var mainRole: Boolean = false
+
+    override fun onPrepared(playerId: PlayerId) = delegate.onPrepared(playerId)
+
+    override fun onTracksSelected(
+        parameters: LoadControl.Parameters,
+        trackGroups: TrackGroupArray,
+        trackSelections: Array<ExoTrackSelection>
+    ) = delegate.onTracksSelected(parameters, trackGroups, trackSelections)
+
+    override fun onStopped(playerId: PlayerId) = delegate.onStopped(playerId)
+
+    override fun onReleased(playerId: PlayerId) = delegate.onReleased(playerId)
+
+    override fun getAllocator(playerId: PlayerId): Allocator = delegate.getAllocator(playerId)
+
+    override fun getBackBufferDurationUs(playerId: PlayerId): Long = delegate.getBackBufferDurationUs(playerId)
+
+    override fun retainBackBufferFromKeyframe(playerId: PlayerId): Boolean =
+        delegate.retainBackBufferFromKeyframe(playerId)
+
+    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+        // 暂停的槽位（待命首帧就绪 / 预览首帧就绪 / 用户暂停）立即停载，把带宽让给正在播放的主槽位
+        if (!parameters.playWhenReady) return false
+        if (!mainRole) {
+            return parameters.bufferedDurationUs < auxMaxUs && delegate.shouldContinueLoading(parameters)
+        }
+        return delegate.shouldContinueLoading(parameters)
+    }
+
+    override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
+        if (!mainRole) {
+            val speed = parameters.playbackSpeed.coerceAtLeast(0.1f)
+            return parameters.bufferedDurationUs >= (auxStartUs / speed).toLong()
+        }
+        return delegate.shouldStartPlayback(parameters)
+    }
+
+    override fun shouldContinuePreloading(
+        playerId: PlayerId,
+        timeline: Timeline,
+        mediaPeriodId: MediaSource.MediaPeriodId,
+        bufferedDurationUs: Long
+    ): Boolean = delegate.shouldContinuePreloading(playerId, timeline, mediaPeriodId, bufferedDurationUs)
+}
 
 /**
  * App 级全局 Player 容器：通过 StateFlow 对外暴露显式播放状态与进度。
@@ -162,12 +236,25 @@ class PlayerController(
      * [promoteStandbyToMain] 互换。实例只在构造时创建一次，运行期绝不新建 / 重建 ExoPlayer；
      * `repeatMode=OFF` 时自动连播由 FeedScreen 在 Ended 时切到下一页，关闭时停在结束帧，不做单曲循环。
      */
+    /** 每个槽位的角色化 LoadControl（主 / 辅助缓冲上限不同），角色互换只切换 mainRole 标记 */
+    private val slotLoadControls: Array<SlotLoadControl> = Array(SLOT_COUNT) { SlotLoadControl(tuning) }
     private val slotPlayers: Array<ExoPlayer> = Array(SLOT_COUNT) { index ->
-        ExoPlayer.Builder(appContext).build().apply {
-            repeatMode = Player.REPEAT_MODE_OFF
-            // 初始槽位 0 为主播放（出声），其余为静音待命；角色互换时同步切换 volume
-            volume = if (index == 0) 1f else 0f
-        }
+        ExoPlayer.Builder(appContext)
+            .setLoadControl(slotLoadControls[index].apply { mainRole = index == 0 })
+            // 关闭平台诊断（MediaMetricsListener）：每次换源 / setMediaSource 都会在主线程跑一遍
+            // timeline 会话分析（实测可占数十 ms 主线程），对播放体验无收益
+            .setUsePlatformDiagnostics(false)
+            .build()
+            .apply {
+                repeatMode = Player.REPEAT_MODE_OFF
+                // 初始槽位 0 为主播放（出声），其余为静音待命；角色互换时同步切换 volume
+                volume = if (index == 0) 1f else 0f
+            }
+    }
+
+    /** 角色互换后刷新各槽位 LoadControl 角色标记：只有当前主槽位享受主缓冲上限 */
+    private fun refreshSlotLoadRoles() {
+        for (i in 0 until SLOT_COUNT) slotLoadControls[i].mainRole = i == mainSlotIndex
     }
 
     /** 角色 → 物理槽位索引：主播放 / 预览（下一张卡片）/ 保留（上一张主卡片） */
@@ -372,6 +459,8 @@ class PlayerController(
     private val slotListeners: Array<Player.Listener> = Array(SLOT_COUNT) { slot -> SlotListener(slot) }
 
     init {
+        // 共享磁盘缓存在后台线程提前初始化（建目录 + SQLite），避免首次 loadStreams 在主线程做磁盘 IO
+        scope.launch(Dispatchers.IO) { runCatching { mediaCache } }
         for (slot in 0 until SLOT_COUNT) slotPlayers[slot].addListener(slotListeners[slot])
         startTicker()
         Log.d(
@@ -591,10 +680,11 @@ class PlayerController(
     private fun createPreloadPlayer(): ExoPlayer {
         // 预载路：不出声、无 Surface、只写共享磁盘缓存；LoadControl 按设备分级收紧
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(tuning.preloadMinBufferMs, tuning.preloadMaxBufferMs, 1_000, 2_000)
+            .setBufferDurationsMs(tuning.preloadMinBufferMs, tuning.preloadMaxBufferMs, 1_000, 1_000)
             .build()
         return ExoPlayer.Builder(appContext)
             .setLoadControl(loadControl)
+            .setUsePlatformDiagnostics(false)
             .build()
             .apply {
                 volume = 0f
@@ -1085,6 +1175,7 @@ class PlayerController(
         p.playbackParameters = PlaybackParameters(currentSpeed)
         slotPauseOnFirstFrame[slot] = false
         _mainSlot.value = mainSlotIndex
+        refreshSlotLoadRoles()
         _firstFrameRendered.value = slotFirstFrame[slot]
         publishSlotFrames()
         _previewFirstFrame.value = false
@@ -1135,7 +1226,7 @@ class PlayerController(
     fun warmCache(
         streams: PlayStreams,
         cacheKey: String,
-        maxBytes: Long = 1_800_000L
+        maxBytes: Long = 1_000_000L
     ) {
         if (cacheKey.isEmpty()) return
         scope.launch(Dispatchers.IO) {
