@@ -25,8 +25,17 @@ import io.github.roc9579.biliflow.data.remote.CredentialStore
 import io.github.roc9579.biliflow.data.remote.DanmakuXmlParser
 import io.github.roc9579.biliflow.data.remote.WbiSigner
 import io.github.roc9579.biliflow.util.AppLog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 真实数据源：消费官方分发顺序的内容，不自建推荐算法。
@@ -114,6 +123,15 @@ class BiliFeedRepository(
     /** App 推荐游标：null 表示新一轮首请求（idx=0、pull=true），否则为上一批返回的末条 idx。 */
     private var appFeedCursor: String? = null
 
+    /** UP 主头像内存缓存（mid → face）：App 卡片不带头像，补查一次后长期复用。 */
+    private val appAvatarCache = ConcurrentHashMap<Long, String>()
+
+    /** 正在后台补查头像的 UP 主（防止同一 mid 重复请求）。 */
+    private val appAvatarFetching: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+    /** 头像后台预热作用域：仓库为进程级单例，协程随进程存活。 */
+    private val appAvatarScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     /**
      * App 首页推荐：每批 10 条，按官方返回的 idx 游标翻页；循环补足到一页数量。
      * 过滤横幅 / 直播 / 番剧等非 av 卡片，只把普通视频卡片转成刷流条目。
@@ -174,7 +192,66 @@ class BiliFeedRepository(
             appFeedCursor = lastIdx
             if (lastIdx == null) break
         }
-        return result.distinctBy { it.id }
+        return fillAppAvatars(result.distinctBy { it.id })
+    }
+
+    /**
+     * App 首页推荐卡片自身不携带 UP 主头像（args 只有 up_id / up_name / aid 等）：
+     * - 解析时先读内存缓存：已补查过的 UP 主直接带真实头像，翻页 / 回滑 / 切源卡片即刻可用；
+     * - 未命中的 UP 主在后台并发补查官方 card 接口写入缓存（≤6 并发），**不阻塞当前页返回**，
+     *   首帧不被额外网络请求拖慢；当前视频的头像同时由播放页 view 详情（owner.face）回填。
+     */
+    private fun fillAppAvatars(items: List<VideoItem>): List<VideoItem> {
+        val missing = ArrayList<Long>()
+        val withCachedAvatar = items.map { v ->
+            val mid = v.authorMid
+            if (v.authorAvatar.isBlank() && mid > 0L) {
+                val face = appAvatarCache[mid]
+                if (face.isNullOrBlank()) {
+                    missing += mid
+                    v
+                } else {
+                    v.copy(authorAvatar = face)
+                }
+            } else {
+                v
+            }
+        }
+        val pending = missing.distinct().filter { appAvatarFetching.add(it) }
+        if (pending.isNotEmpty()) {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            appAvatarScope.launch {
+                try {
+                    val gate = Semaphore(6)
+                    val fetched = pending.map { mid ->
+                        async {
+                            var failReason: String? = null
+                            val face = runCatching {
+                                gate.withPermit {
+                                    api.get(
+                                        BiliEndpoints.CARD,
+                                        mapOf("mid" to mid.toString(), "photo" to "false")
+                                    ).optJSONObject("data")?.optJSONObject("card")?.optString("face").orEmpty().https()
+                                }
+                            }.onFailure { failReason = it.javaClass.simpleName + ":" + it.message }.getOrDefault("")
+                            if (face.isBlank()) AppLog.w(TAG, "avatar miss mid=$mid reason=$failReason")
+                            mid to face
+                        }
+                    }.awaitAll()
+                    fetched.forEach { (mid, face) -> if (face.isNotBlank()) appAvatarCache[mid] = face }
+                    AppLog.d(
+                        TAG,
+                        "app feed avatars prefetched=${fetched.count { it.second.isNotBlank() }}/${pending.size} " +
+                            "costMs=${android.os.SystemClock.elapsedRealtime() - startedAt}"
+                    )
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "app feed avatar prefetch failed: ${e.message}")
+                } finally {
+                    appAvatarFetching.removeAll(pending.toSet())
+                }
+            }
+        }
+        return withCachedAvatar
     }
 
     /** App 推荐卡片 → 刷流条目：只取卡片字段，缺失的计数保持 0（进入播放页后由 view 接口补齐）。 */
@@ -191,6 +268,7 @@ class BiliFeedRepository(
         val author = args?.optString("up_name").orEmpty()
             .ifEmpty { optJSONObject("desc_button")?.optString("text").orEmpty() }
             .ifEmpty { "UP 主" }
+        val upId = args?.optLong("up_id") ?: 0L
         val duration = player?.optInt("duration")?.takeIf { it > 0 }
             ?: parseDurationText(optString("cover_right_text"))
         return VideoItem(
@@ -200,7 +278,11 @@ class BiliFeedRepository(
             cid = player?.optLong("cid") ?: 0L,
             title = optString("title"),
             author = author,
-            authorMid = args?.optLong("up_id") ?: 0L,
+            authorMid = upId,
+            authorAvatar = args?.optString("up_face").orEmpty()
+                .ifEmpty { args?.optString("face").orEmpty() }
+                .ifEmpty { appAvatarCache[upId].orEmpty() }
+                .https(),
             coverUrl = optString("cover").ifEmpty { optString("pic") }.https(),
             durationSec = duration,
             trackId = optString("track_id")
@@ -735,6 +817,10 @@ class BiliFeedRepository(
         val data = view(video.bvid) ?: return null
         val stat = data.optJSONObject("stat")
         val owner = data.optJSONObject("owner")
+        val ownerMid = owner?.optLong("mid") ?: 0L
+        val ownerFace = owner?.optString("face").orEmpty().https()
+        // 详情接口带 owner.face：顺便写入头像缓存，供后续 App 推荐解析同一 UP 主时直接复用
+        if (ownerMid > 0L && ownerFace.isNotBlank()) appAvatarCache[ownerMid] = ownerFace
         val pages = data.optJSONArray("pages")?.let { array ->
             (0 until array.length()).mapNotNull { i ->
                 val p = array.optJSONObject(i) ?: return@mapNotNull null
@@ -787,9 +873,9 @@ class BiliFeedRepository(
                 like = stat?.optInt("like") ?: 0
             ),
             pages = pages,
-            ownerMid = owner?.optLong("mid") ?: 0L,
+            ownerMid = ownerMid,
             ownerName = owner?.optString("name").orEmpty(),
-            ownerFace = owner?.optString("face").orEmpty().https(),
+            ownerFace = ownerFace,
             copyright = data.optInt("copyright"),
             seasonId = season?.optLong("id") ?: 0L,
             seasonTitle = season?.optString("title").orEmpty(),

@@ -154,7 +154,6 @@ import io.github.roc9579.biliflow.ui.components.FrameThumbnailLoader
 import io.github.roc9579.biliflow.ui.components.DanmakuLayer
 import io.github.roc9579.biliflow.ui.components.LiquidGlassSurface
 import io.github.roc9579.biliflow.ui.components.LocalGlassReduced
-import io.github.roc9579.biliflow.ui.components.LikeBurst
 import io.github.roc9579.biliflow.ui.components.LoadingDots
 import io.github.roc9579.biliflow.ui.components.VideoPlaceholder
 import io.github.roc9579.biliflow.ui.components.VideoProgressBar
@@ -294,8 +293,6 @@ fun FeedScreen(
     var sourceDragDir by remember { mutableIntStateOf(0) }
     var sourceDragProgress by remember { mutableFloatStateOf(0f) }
     var sourceDragSwitching by remember { mutableStateOf(false) }
-    /** P2-6 双击爆心触发时间戳（只让 LikeBurst 局部重组，不波及根作用域） */
-    var likeBurstAt by remember { mutableLongStateOf(0L) }
     /** 松手瞬间的水平速度（px/s）与轨道宽度：交接给切源弹簧作初速度，跟手不「先停再动」 */
     var sourceDragVelocity by remember { mutableFloatStateOf(0f) }
     var sourceDragWidthPx by remember { mutableFloatStateOf(0f) }
@@ -1601,6 +1598,24 @@ fun FeedScreen(
         }
     }
 
+    /**
+     * 用 view 详情回填作者资料：App 推荐卡片不带 UP 主头像（需单独补查），
+     * 补查失败时用详情里的 owner 兜底，保证右侧头像玻璃按钮始终能显示真实头像。
+     */
+    fun updateVideoAuthor(videoId: String, author: String, authorMid: Long, avatar: String) {
+        val index = feedItems.indexOfFirst { it.id == videoId }
+        if (index < 0) return
+        val old = feedItems[index]
+        val next = old.copy(
+            author = author.takeIf { it.isNotBlank() } ?: old.author,
+            authorMid = authorMid.takeIf { it > 0L } ?: old.authorMid,
+            authorAvatar = avatar.takeIf { it.isNotBlank() } ?: old.authorAvatar
+        )
+        if (next != old) {
+            feedItems = feedItems.toMutableList().also { it[index] = next }
+        }
+    }
+
     // 切到当前视频后用官方 view 接口一次补全：详细简介 / 发布时间 / 播放量 / 分 P / 点赞与评论计数，
     // 让文案区与右侧栏在打开任何附加页面之前就拿到真实数据
     LaunchedEffect(currentVideo?.id, activeRepository) {
@@ -1624,6 +1639,7 @@ fun FeedScreen(
             seasonEpisodes = detail.seasonEpisodes
         )
         if (detail.pages.isNotEmpty()) pageParts = detail.pages
+        updateVideoAuthor(video.id, detail.ownerName, detail.ownerMid, detail.ownerFace)
         updateVideoCounts(
             videoId = video.id,
             commentCount = detail.stat.reply,
@@ -2577,7 +2593,6 @@ fun FeedScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     else -> Unit
                 }
-                if (action == GestureAction.OpenComments) likeBurstAt = SystemClock.uptimeMillis()
                 vm.onGestureAction(action, currentVideo)
             },
             onLongPressStart = {
@@ -3891,9 +3906,6 @@ fun FeedScreen(
                 }
             }
         }
-
-        // P2-6 双击爆心：仅图形层缩放 / 透明度动画，不拦截点击
-        LikeBurst(likeBurstAt, modifier = Modifier.fillMaxSize())
 
         // 空列表（如账号历史 / 稍后再看为空）时给出明确提示，避免整屏纯黑无反馈
         if (feedItems.isEmpty() && !isLoading) {
