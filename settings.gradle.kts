@@ -22,3 +22,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "BiliFlow"
 include(":app")
+include(":benchmark")

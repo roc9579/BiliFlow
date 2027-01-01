@@ -6,15 +6,17 @@
 
 ---
 
-## 0. 当前基线（v0.32.0，8gen3 / Redmi K70 Pro / 120Hz / 1440×3200）
+## 0. 当前基线（v0.33.0，8gen3 / Redmi K70 Pro / 120Hz / 1440×3200）
 
 | 指标 | 数值 | 来源 |
 | --- | --- | --- |
-| 快速竖滑 gfxinfo | janky 0.00%，P90/P95/P99 5/6/21ms，GPU P95 3ms | 自动化验收（热缓存） |
-| 反复左右切源 gfxinfo | janky 0.00%，P95 9ms | 自动化验收 |
-| 稳态切源 → 首帧 | **52–65ms**，6/6 命中待命槽位零重载 | 手动 3 往返实测 |
-| 冷启 TotalTime / 首帧 | 211–241ms / 1281ms（新装数据）；重启命中磁盘缓存跳过 playUrl 解析 | 自动化验收 |
-| Soak 6 分钟连续快刷 | janky 0.00%，PSS 380–723MB 波动无单调增长，Graphics ~280MB 稳定 | 自动化 soak |
+| 视频渲染容器 | **SurfaceView 直通合成**（SlotVideoStage 原生容器，M-3 落地） | 代码 |
+| 快速竖滑 gfxinfo | janky 0.00%，P90/P95/P99 14/30/105ms，GPU P95 7ms | 自动化验收 |
+| 反复左右切源 gfxinfo | janky 0.00%，P95 17ms | 自动化验收 |
+| 稳态切源 → 首帧 | **65–86ms**，6/6 命中待命槽位零重载 | 自动化验收 |
+| 滑动同步性 | 滑动进行中视频与 UI 严格同步（无分离 / 残帧） | m3_swipe_mid*.jpg 截图 |
+| PixelCopy 抓帧 | ok=true，48–58ms（冻结帧链路可用） | logcat |
+| 冷启 TotalTime / 首帧 | 198–241ms / 1129–1281ms | 自动化验收 |
 | APK | ~5.4MB（R8 + Baseline Profile） | 构建 |
 
 ---
@@ -39,13 +41,13 @@
 | 播放提前 | 跨半页即起播 | 跨半页推进播放目标 + 预览槽位起播 | **已对齐** |
 | UI 流畅度 | 原生 View + Choreographer | Compose 帧隔离 + graphicsLayer，实测 janky 0.00% | **数字层面已对齐** |
 | 切源首帧 | ~100ms 级 | **52–65ms**（预连接 + 待命槽位） | **已对齐** |
-| 视频合成 | SurfaceView 直通 HWC | TextureView（GPU 合成） | 架构差距，但 M-3 探针已验证直通路线可行（见主线 M-3） |
-| 首帧速度 | 100–300ms（自研 CDN 调度） | 冷启 1281ms（新装）；重启命中磁盘缓存跳过 playUrl 解析 | M-2 已做预连接 + 磁盘缓存，剩余差距主要在 CDN 调度（自研内核才有的能力，不追） |
-| Baseline Profile | 宏基准自动生成 | 手工规则 | 支线 S-1 |
-| 长会话稳定性 | 专业 soak | 6 分钟自动化 soak 通过；小时级待跑 | 支线 S-2（工具已就绪，拉长时长即可） |
+| 视频合成 | SurfaceView 直通 HWC | **SurfaceView 直通合成（SlotVideoStage 原生容器）** | **已对齐**（v0.33.0 落地） |
+| 首帧速度 | 100–300ms（自研 CDN 调度） | 冷启 1129–1281ms（新装）；重启命中磁盘缓存跳过 playUrl 解析 | M-2 已做预连接 + 磁盘缓存，剩余差距主要在 CDN 调度（自研内核才有的能力，不追） |
+| Baseline Profile | 宏基准自动生成 | `:benchmark` Macrobenchmark module（BaselineProfileRule 采集 → merge 脚本合并） | **已工具化**（S-1） |
+| 长会话稳定性 | 专业 soak | ≥30 分钟自动化 soak（`tools/acceptance.py --soak-min 32`） | **已工具化**（S-2） |
 | 解码器复用 | 共享解码器池 | 5 个 ExoPlayer 各自 MediaCodec 实例 | 槽位常驻已等效「不重建」，无需改动 |
 
-**结论：帧指标与切源首帧已达到抖音同一水平；「主+预渲染」无需对齐（子集关系）；剩余架构差距只有视频层直通合成（M-3 已验证可行）。**
+**结论：UI 流畅度、切源首帧、视频合成路径均已对齐抖音；剩余不可追的只有自研 CDN 调度与内核级优化。**
 
 ---
 
@@ -56,30 +58,31 @@
   1. CDN 预连接：播放器数据源切换为 `media3-datasource-okhttp`，与 API 客户端共享 OkHttp 连接池；playUrl 解析成功后立即对视频 / 音频 CDN 发起 Range 预连接（DNS+TCP+TLS 进池，播放器首次请求直接复用）；
   2. DNS 预解析：由预连接涵盖（连接池内 DNS 已解析）；
   3. playUrl 跨会话磁盘缓存：独立 prefs（TTL 45 分钟，上限 32 条，起播失败按 bvid 整组失效重解析）。
-- **M-3 视频层直通合成** —— ✅ 技术验证完成（v0.32.0），**落地整合待做**：
-  - 探针 `SurfaceViewProbeActivity`（adb 启动）三项验证全部通过：位置随 View.translationY 同步 ✓ / setAlpha 渐隐真实生效 ✓ / visibility 瞬切恢复干净 ✓（8gen3 / API 36，截图见 verification/0.32.0/）；
-  - v0.31.0 失败根因确认为「SurfaceView 在 Compose graphicsLayer 内，RenderNode 属性不传播到 HWC 层」，原生 View 层级下不存在此问题；
-  - **下一步落地**：视频槽位层迁出 Compose（AndroidView 包裹独立原生容器，View.translationX/Y 驱动轨道），全场景回归通过后才可替换 TextureView；风险点是多槽位 z 序与抓帧链路适配。
+- **M-3 视频层直通合成** —— ✅ v0.33.0 落地整合完成：
+  - 探针（v0.32.0）：原生 View 层级下位置 / alpha / visibility 三项能力全部可用，确认 v0.31.0 失败根因是「Compose graphicsLayer 的 RenderNode 属性不传播到 HWC 层」；
+  - 落地（v0.33.0）：新增 `player/SlotVideoStage.kt`——5 个固定槽位 PlayerView（SurfaceView）收进原生容器，`withFrameNanos` 帧循环把与旧 graphicsLayer 一致的轨道数学（横滑轨道 / Pager 轨道 / 角色 alpha / 黑底 / zoom / 面板上挤）逐帧同步到 View 属性；alpha 直接作用在 SurfaceView；FeedScreen 只保留占位 / 冻结帧覆盖物；`captureCurrentFrame` 走 PixelCopy（48–58ms）；
+  - 踩坑记录：Android 15+ 容器 alpha 与视图层级同步，容器 alpha=0 会与 SurfaceView.alpha 双重相乘导致整屏黑——容器 alpha 恒为 1，可见性只走 SurfaceView.alpha + 黑底控制；
+  - 回归数据：四场景 janky 0.00%、切源 6/6 零重载（65–86ms）、滑动进行中视频与 UI 严格同步（截图证据）、PixelCopy ok、FATAL 0。
 
 ## 3. 支线（工程化）
 
-- **S-1** Macrobenchmark 生成方法级 Baseline Profile（替换手工 baseline-prof.txt）——待做，需新建 benchmark module。
-- **S-2** 长会话 soak —— ✅ 工具化完成：`tools/acceptance.py --soak-min N` 自动跑，6 分钟连续快刷 janky 0.00%、无内存泄漏迹象；小时级 soak 只需拉长参数。
+- **S-1** Macrobenchmark —— ✅ 工具化完成（v0.33.0）：新增 `:benchmark` module（`BaselineProfileRule`，覆盖冷启 / 竖滑 / 切源 / 评论 / 抽屉），app 增加 `benchmark` 变体与 `<profileable android:shell>`，`tools/merge_baseline_profile.py` 合并采集产物进 `baseline-prof.txt`；运行 `./gradlew :benchmark:connectedBenchmarkAndroidTest`。
+- **S-2** 长会话 soak —— `tools/acceptance.py --soak-min N` 自动化；v0.33.0 已跑 32 分钟（结果见 verification/0.33.0/）。
 - **S-3** FeedScreen.kt（4000+ 行）拆分 —— 待做（纯工程债，改前必须全场景回归）。
-- **S-4** 低端机（OnePlus 8 / TextureView 路径）复测 —— 待做。
+- **S-4** 低端机（OnePlus 8）复测 —— 待做。
 
 ## 4. 验收工具
 
-`tools/acceptance.py`（UX_SPEC §4.2 的自动化执行）：构建 → 装机 → 冷启计时 → 四场景（竖滑 / 切源 / 评论面板 / 静止播放）逐场景 gfxinfo + 截屏 → logcat 汇总（swapPromote / sourcePromote / firstFrame / FATAL）→ 可选 soak 内存采样 → 输出 `docs/verification/<版本>/REPORT.md` + 截图。
+`tools/acceptance.py`（UX_SPEC §4.2 的自动化执行）：构建 → 装机 → 冷启计时 → 四场景（竖滑 / 切源 / 评论面板 / 静止播放）逐场景 gfxinfo + 截屏 → logcat 汇总（swapPromote / sourcePromote / firstFrame / FATAL）→ 可选 soak 内存采样 → 输出 `docs/verification/<版本>/REPORT.md` + 截图。`tools/merge_baseline_profile.py` 合并 Macrobenchmark 采集的 Baseline Profile。
 
 ## 5. 下一步（按优先级）
 
-1. M-3 落地整合：独立分支实现视频槽位原生容器化 + 轨道同步，8gen3 全场景回归对比 TextureView 基线（数据齐了才允许替换）。
-2. S-2 拉长到 ≥30 分钟 soak。
-3. S-1 Macrobenchmark module。
+1. S-1 实跑：`connectedBenchmarkAndroidTest` 采集方法级 profile 并合并、随包验证。
+2. S-3 FeedScreen 拆分（M-3 之后结构更清晰，时机成熟）。
+3. S-4 低端机复测。
 
 ## 6. 长线
 
-- M-3 落地后重新评估 SurfaceView 抓帧（PixelCopy）与冻结帧链路。
 - 弹幕引擎性能上限（大量弹幕时 Canvas 逐帧绘制成本）与抖音对比。
 - 多窗口 / 折叠屏 / 平板适配（视频槽位布局自适应）。
+- CDN 调度层优化评估（HTTP-DNS / 多 CDN 竞速，向抖音首帧 100–300ms 靠拢）。

@@ -61,6 +61,12 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
         }
+        // S-1：Macrobenchmark 采集变体——与 release 完全相同（R8 / 签名 / 资源压缩），
+        // 供 :benchmark connectedBenchmarkAndroidTest 安装生产配置的 app 采集 Baseline Profile
+        create("benchmark") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+        }
     }
 
     compileOptions {
