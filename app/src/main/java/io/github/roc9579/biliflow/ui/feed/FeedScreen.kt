@@ -394,12 +394,25 @@ fun FeedScreen(
      * 构图与真实视频完全一致（同一宽高比、同一画面），不再用模糊的 16:9 封面裁切。
      */
     val firstFrames = remember { mutableStateMapOf<String, ImageBitmap>() }
+    /**
+     * 首帧抓取的单飞闸与失败备忘（v0.33.1）：每条视频抓首帧要起一个 MediaMetadataRetriever
+     * （OP8 实测 setDataSource 0.3–2.6s、还会抢解码器/网络），连滑时旧实现每页并发抓两条 +
+     * 进度条 warmUp 再起一条 → 十几个 MMR 同时跑，把旧机主线程拖进卡顿甚至 ANR。
+     * 现在全局只允许一路在跑（抢不到就放弃、由封面占位兜底），失败过的视频本会话不再重试。
+     */
+    val firstFrameGate = remember { java.util.concurrent.Semaphore(1) }
+    val firstFrameFailed = remember {
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+    }
     /** 从历史 / 稍后再看 / 收藏夹卡片进入刷流时记录入口，返回时先回到卡片页而不是主页 */
     var libraryReturn by remember { mutableStateOf<CustomFeedSpec?>(null) }
     /** 个人内容卡片页退出后，等 push 收回动画结束再唤出侧边栏（避免底层视频流视差冲突） */
     var pendingDrawerAfterPush by remember { mutableStateOf(false) }
     /** 主播放器当前实际承载的视频键（id + 分 P）：返回同一视频时跳过重载与首帧重置 */
     var loadedPlaybackKey by remember { mutableStateOf("") }
+    /** 主播放器瞬时错误自愈（v0.33.1）：重载触发计数与本次视频已重试次数 */
+    var playbackRetryNonce by remember { mutableIntStateOf(0) }
+    var playbackRetryCount by remember { mutableIntStateOf(0) }
     /** 大页面遮挡期间冻结当前视频真实画面，避免暂停时 TextureView 被遮挡后露出黑帧 */
     var overlayFreeze by remember { mutableStateOf(false) }
     /** 用户正在拖动翻页：期间冻结进度记忆，保证记住的进度与抓到的画面帧一致 */
@@ -465,19 +478,28 @@ fun FeedScreen(
      * 失败或本地示例直接返回 null，由封面占位兜底。不阻塞主线程、不影响播放。
      */
     suspend fun grabFirstFrame(video: VideoItem, streams: PlayStreams?): ImageBitmap? {
-        if (firstFrames.containsKey(video.id)) return null
+        if (firstFrames.containsKey(video.id) || firstFrameFailed.contains(video.id)) return null
         val url = streams?.videoUrl?.takeIf { it.isNotEmpty() } ?: return null
+        // 全局单飞：已有抓帧在跑就直接放弃（封面 / 冻结帧占位兜底），不堆积 MMR 线程
+        if (!firstFrameGate.tryAcquire()) return null
         // 复用长按帧预览的取帧器：标准 Chrome UA + Referer、setDataSource 2.6s 超时保护，
         // 避免裸 MediaMetadataRetriever 在 CDN 上长时间卡住预取协程（曾导致切源预取被拖慢数秒）
         val loader = FrameThumbnailLoader(url)
         val bitmap = try {
             withTimeoutOrNull(2_600L) { loader.frameAt(0L, 180, exact = false) }
         } finally {
-            loader.release()
+            // release 是原生销毁调用：放 IO 线程且不可取消，绝不占主线程（本协程由主线程 scope 发起）
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                runCatching { loader.release() }
+            }
+            firstFrameGate.release()
         }
         if (bitmap != null) {
             rememberFirstFrame(video.id, bitmap)
             Log.d(TAG_PERF, "firstFrameGrab video=${video.id} size=${bitmap.width}x${bitmap.height}")
+        } else {
+            if (firstFrameFailed.size < 64) firstFrameFailed.add(video.id)
+            Log.d(TAG_PERF, "firstFrameGrab FAILED video=${video.id}")
         }
         return bitmap
     }
@@ -1399,6 +1421,54 @@ fun FeedScreen(
             }
         }
     }
+    // 主播放器瞬时错误自愈（v0.33.1）：弱网 / 抢滑时 ERROR_CODE_IO_NETWORK_CONNECTION_FAILED 等
+    // 会把主槽位留在 STATE_ERROR——旧实现只把状态写成 Error 不再恢复（画面停在旧帧、进度 00:00 不动，
+    // 或只剩错误文案）。自动清掉该视频的 playUrl 缓存 + 主槽位重载，最多 5 次退避重试；起播成功后清零。
+    LaunchedEffect(rawPlaybackState, currentVideo?.id) {
+        when (val s = rawPlaybackState) {
+            is PlaybackState.Error -> {
+                val video = currentVideo ?: return@LaunchedEffect
+                if (playbackRetryCount >= 5) return@LaunchedEffect
+                val attempt = playbackRetryCount
+                playbackRetryCount = attempt + 1
+                Log.w(TAG_PERF, "autoRetry attempt=${attempt + 1} video=${video.id} cause=${s.message}")
+                kotlinx.coroutines.delay(350L + attempt * 600L)
+                vm.invalidatePlayUrl(video)
+                prefetchCache = prefetchCache - video.id
+                loadedPlaybackKey = ""
+                controller.invalidateFirstFrame()
+                playbackRetryNonce++
+            }
+            PlaybackState.Playing, PlaybackState.Ready -> {
+                if (playbackRetryCount != 0) playbackRetryCount = 0
+            }
+            else -> Unit
+        }
+    }
+    // 网络恢复自愈（v0.33.1）：断网超过自动重试窗口（5 次约 20s）后，只要系统重新拿到默认网络，
+    // 且主播放器仍停在错误态，就清零计数立即重新解析 + 加载
+    DisposableEffect(context) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                scope.launch {
+                    val s = rawPlaybackState
+                    val video = currentVideo ?: return@launch
+                    if (s is PlaybackState.Error) {
+                        Log.w(TAG_PERF, "networkRestored retry video=${video.id}")
+                        playbackRetryCount = 0
+                        vm.invalidatePlayUrl(video)
+                        prefetchCache = prefetchCache - video.id
+                        loadedPlaybackKey = ""
+                        controller.invalidateFirstFrame()
+                        playbackRetryNonce++
+                    }
+                }
+            }
+        }
+        val registered = runCatching { cm?.registerDefaultNetworkCallback(callback) }.isSuccess
+        onDispose { if (registered) runCatching { cm?.unregisterNetworkCallback(callback) } }
+    }
     LaunchedEffect(rawPlaybackState, autoPlayNext, currentPage, feedItems.size, pipMode, pageParts.size, partCid) {
         if (rawPlaybackState is PlaybackState.Ended && autoPlayNext && !pipMode) {
             // 分 P 优先：同一 BV 播完当前 P 后自动切下一 P，而不是滑到下一条视频
@@ -1504,7 +1574,7 @@ fun FeedScreen(
     // 切到新视频或切换分 P：只向 ViewModel 发事件；playUrl 解析 / 缓存与
     // setMediaSource 全在 ViewModel 内完成，切页绝不重建 Player 或 PlayerView。
     // 不把 source 作为 key，避免切标签但列表尚未替换时误触发重新加载。
-    LaunchedEffect(currentVideo?.id, partCid, activeRepository) {
+    LaunchedEffect(currentVideo?.id, partCid, activeRepository, playbackRetryNonce) {
         val base = currentVideo ?: return@LaunchedEffect
         val video = if (partCid > 0L) base.copy(cid = partCid) else base
         // 切页瞬间先把已知比例（解析结果 / 历史记忆）应用到排版，页面一步到位，不等播放器回调
@@ -1684,7 +1754,12 @@ fun FeedScreen(
     // 跨过半页 / 切源时直接把预览槽位升级为主播放槽位（角色互换，零重载）；
     // 与主播放器共用磁盘缓存，不重复加载主槽位已承载的那一条。
     val previewVideo = feedItems.getOrNull(previewPage)
-    LaunchedEffect(previewPage, previewVideo?.id, feedItems.size, pipMode, mainSlot, currentVideo?.id) {
+    // 预览槽位出错自愈（v0.33.1）：previewErrorTick 每次预览槽位 onPlayerError +1 →
+    // 清掉该视频 playUrl 缓存重新解析并重载该槽位（避免拿失效 URL 一等就是 1.2s 再走主槽位兜底）
+    val previewErrorTick by controller.previewErrorTick.collectAsState()
+    var previewRetryCount by remember { mutableIntStateOf(0) }
+    LaunchedEffect(previewVideo?.id) { previewRetryCount = 0 }
+    LaunchedEffect(previewPage, previewVideo?.id, feedItems.size, pipMode, mainSlot, currentVideo?.id, previewErrorTick) {
         val pv = previewVideo
         if (pv == null || pipMode || pv.localResId != null || pv.bvid.isEmpty() ||
             controller.tuning.tier == DeviceTier.LOW
@@ -1695,6 +1770,12 @@ fun FeedScreen(
         // 该视频正由主槽位承载（角色互换后预览页尚未前移 / 切源目标即当前视频）：不重复加载，
         // 等 previewPage 前移后由本 effect 再预播下一张卡片
         if (pv.id == currentVideo?.id) return@LaunchedEffect
+        // 预览槽位是出错态（URL 过期 / CDN 4xx）：清缓存重新解析（最多 2 次，防止死循环刷请求）
+        if (controller.previewVideoId == pv.id && controller.previewHasError() && previewRetryCount < 2) {
+            previewRetryCount++
+            vm.invalidatePlayUrl(pv)
+            prefetchCache = prefetchCache - pv.id
+        }
         val streams = prefetchCache[pv.id] ?: try {
             vm.playUrl(pv, 0L, settings.defaultQuality)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1711,8 +1792,10 @@ fun FeedScreen(
         }
         streams.aspectRatio.takeIf { it > 0f }?.let { knownAspects[pv.id] = it }
         val cacheKey = streamCacheKey(pv, streams)
-        // 预览槽位已承载同一条（含缓存键一致）：不重复 stop / prepare
-        if (controller.previewVideoId == pv.id && controller.previewKey == cacheKey) return@LaunchedEffect
+        // 预览槽位已承载同一条（含缓存键一致）且播放器健康：不重复 stop / prepare
+        if (controller.previewVideoId == pv.id && controller.previewKey == cacheKey &&
+            !controller.previewHasError()
+        ) return@LaunchedEffect
         controller.previewStreams(
             videoId = pv.id,
             streams = streams,
@@ -1986,9 +2069,10 @@ fun FeedScreen(
         // 登记预载请求（只记录意图）：由 PlayerController 按设备分级上限与缓冲门控决定实际启动路数
         controller.preloadVideos(requests)
 
-        // P1-6 首帧占位全覆盖：page+1、page+2 后台抓 360px 级首帧（两路并发、2.6s 超时），
-        // 让竖滑落定瞬间即使预览槽位尚未出帧也有真实首帧图，不再退回深色渐变空窗
-        if (controller.tuning.captureFrames) {
+        // P1-6 首帧占位全覆盖：page+1、page+2 后台抓 360px 级首帧（全局单飞、2.6s 超时），
+        // 让竖滑落定瞬间即使预览槽位尚未出帧也有真实首帧图，不再退回深色渐变空窗；
+        // 连续滑动中（isScrollInProgress）不发起：抓帧让位给滚动与起播（v0.33.1 旧机 ANR 治理）
+        if (controller.tuning.captureFrames && !pagerState.isScrollInProgress) {
             val nextTwo = listOfNotNull(
                 feedItems.getOrNull(currentPage + 1),
                 feedItems.getOrNull(currentPage + 2)
@@ -2472,11 +2556,11 @@ fun FeedScreen(
                                     (previewPage - currentPage - offsetFraction) * frameH
                                 else -> 0f
                             }
-                            val alpha = when {
-                                isMainRole -> 1f
-                                isPreviewRole && slotReady -> 1f
-                                isStandbyRole && slotReady && transitionActive -> 1f
-                                else -> 0f
+                            val visible = when {
+                                isMainRole -> true
+                                isPreviewRole && slotReady -> true
+                                isStandbyRole && slotReady && transitionActive -> true
+                                else -> false
                             }
                             val sheetLift = if (isMainRole && (sheetFraction > 0.001f || sheetDragPx > 0f)) {
                                 (frameH * commentLayout.videoLiftFraction * sheetFraction + sheetDragPx)
@@ -2486,7 +2570,7 @@ fun FeedScreen(
                                 slot = slot,
                                 translationX = tx,
                                 translationY = ty,
-                                alpha = alpha,
+                                visible = visible,
                                 backingOpaque = !isMainRole || mainLayerHasFrame,
                                 scale = if (isMainRole) zoom else 1f,
                                 sheetLift = sheetLift

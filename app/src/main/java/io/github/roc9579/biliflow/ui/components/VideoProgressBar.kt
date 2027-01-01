@@ -160,7 +160,9 @@ fun VideoProgressBar(
     }
     val density = LocalDensity.current
     DisposableEffect(frameLoader, playing, density) {
-        frameLoader?.warmUp()
+        // 不再在每次组合 / 切视频时 warmUp（v0.33.1）：每划过一条视频就起一个
+        // MediaMetadataRetriever 去探测流（旧机实测 0.3–2.6s），快速连滑时堆积十几个 MMR
+        // 抢解码器与网络、拖卡主线程。改为用户真正长按进入精细调节时再建立（见下方 LaunchedEffect）。
         // P2-7 帧级预览预生成：播放稳定 4s 后低优先级预取当前时间点 ±2s 的 5 格缩略图，
         // 长按胶片条时直接命中 LruCache；切视频 / 暂停 / 离开页面立即取消，不与起播抢带宽
         var preJob: kotlinx.coroutines.Job? = null
@@ -180,6 +182,10 @@ fun VideoProgressBar(
             preJob?.cancel()
             frameLoader?.releaseAsync()
         }
+    }
+    // 长按进入精细调节时才建立 Retriever（v0.33.1）：避免滑动经过的每条视频都起 MMR 探测
+    LaunchedEffect(fineMode, frameLoader) {
+        if (fineMode) frameLoader?.warmUp()
     }
 
     val context = LocalContext.current

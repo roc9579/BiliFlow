@@ -238,6 +238,13 @@ class PlayerController(
     /** 切页 → 首帧的计时起点与当前加载标签（只用于日志观测，不影响播放逻辑）。 */
     private var loadStartedAtMs = 0L
     private var loadLabel = ""
+    /**
+     * 主槽位最近一次不可恢复错误（v0.33.1）：ExoPlayer 出错后立刻转 STATE_IDLE 并回调
+     * onPlaybackStateChanged，旧实现 syncState() 会把 onPlayerError 刚写入的 Error 状态
+     * 覆盖成 Idle —— 界面既看不到「播放失败」提示，也没有任何恢复路径（画面停在旧帧）。
+     * 错误保持到下一次 beginLoad / 角色升级 / invalidateFirstFrame 才清除。
+     */
+    private var stickyMainError: androidx.media3.common.PlaybackException? = null
     /** 主播放器当前加载的视频流地址（供进度条长按帧预览后台取帧；本地示例为空） */
     var currentVideoUrl: String = ""
         private set
@@ -400,6 +407,13 @@ class PlayerController(
     private val _previewFirstFrame = MutableStateFlow(false)
     val previewFirstFrameRendered: StateFlow<Boolean> = _previewFirstFrame.asStateFlow()
 
+    /** 预览槽位出错计数（v0.33.1）：每次预览槽位 onPlayerError +1，界面据此清缓存重新解析并重载 */
+    private val _previewErrorTick = MutableStateFlow(0)
+    val previewErrorTick: StateFlow<Int> = _previewErrorTick.asStateFlow()
+
+    /** 预览槽位当前播放器是否处于错误态（URL 过期 / CDN 4xx 后不再能互换升级） */
+    fun previewHasError(): Boolean = slotPlayers[previewSlotIndex].playerError != null
+
     /**
      * 本次加载是否已有可展示的画面。切条时先置 false，界面据此用封面占位盖在播放层之上；
      * 只有 [Player.Listener.onRenderedFirstFrame] 真正把首帧渲染到当前 Surface 后才置 true 撤下占位。
@@ -490,10 +504,13 @@ class PlayerController(
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
             if (slot == mainSlotIndex) {
+                stickyMainError = error
                 _state.value = PlaybackState.Error(error.message ?: "播放失败")
                 Log.w(TAG, "playerError key=$loadLabel code=${error.errorCodeName}: ${error.message}")
             } else {
                 Log.w(TAG, "preview playerError key=${slotKeys[slot]} code=${error.errorCodeName}: ${error.message}")
+                // 通知界面：预览槽位出错（多为 URL 过期 / CDN 4xx）→ 清缓存重新解析后重载该槽位
+                if (slot == previewSlotIndex) _previewErrorTick.value = _previewErrorTick.value + 1
             }
         }
     }
@@ -897,6 +914,7 @@ class PlayerController(
             .build()
 
     private fun beginLoad(speed: Float, startPositionMs: Long = 0L) {
+        stickyMainError = null
         // 计时起点取「页面决定切页」那一刻（invalidateFirstFrame）；直接 load 时以这里为准
         if (loadStartedAtMs == 0L) loadStartedAtMs = SystemClock.uptimeMillis()
         _state.value = PlaybackState.Loading
@@ -915,6 +933,7 @@ class PlayerController(
      * 让界面立刻用占位盖住上一条视频残留画面，同时开始记录「切页 → 首帧」耗时。
      */
     fun invalidateFirstFrame() {
+        stickyMainError = null
         _firstFrameRendered.value = false
         slotFirstFrame[mainSlotIndex] = false
         publishSlotFrames()
@@ -997,7 +1016,10 @@ class PlayerController(
         if (slotVideoIds.any { it == videoId }) return
         val slot = previewSlot
         val p = slotPlayers[slot]
-        if (slotVideoIds[slot] == videoId && slotKeys[slot] == cacheKey && p.mediaItemCount > 0) return
+        // 已承载同一视频且播放器健康才跳过；出错态（URL 过期 / CDN 4xx）允许用新解析的流原地重载
+        if (slotVideoIds[slot] == videoId && slotKeys[slot] == cacheKey && p.mediaItemCount > 0 &&
+            p.playerError == null
+        ) return
         // 预览即将接管这条视频：先停掉同一条的预载，避免预载写入与预览读取并发争用同一缓存键
         if (cacheKey.isNotEmpty()) stopPreload(cacheKey)
         slotVideoIds[slot] = videoId
@@ -1243,6 +1265,7 @@ class PlayerController(
     /** 互换成功后把新主槽位的音量 / 倍速 / 对外状态一次性同步（首帧 / 尺寸 / 进度 / 缓存键 / 日志） */
     private fun applyPromotedMain(slot: Int, videoId: String, play: Boolean, fromRole: String) {
         val p = slotPlayers[slot]
+        stickyMainError = null
         p.volume = 1f
         p.playbackParameters = PlaybackParameters(currentSpeed)
         slotPauseOnFirstFrame[slot] = false
@@ -1387,6 +1410,13 @@ class PlayerController(
     }
 
     private fun syncState() {
+        // 出错后 ExoPlayer 转入 IDLE：保留 Error 状态直到下一次真正开始加载 / 角色升级，
+        // 否则界面既没有失败提示也观察不到错误（v0.33.1 修复画面卡死无恢复）
+        val sticky = stickyMainError
+        if (sticky != null && player.playbackState == Player.STATE_IDLE) {
+            _state.value = PlaybackState.Error(sticky.message ?: "播放失败")
+            return
+        }
         val next: PlaybackState = when (player.playbackState) {
             Player.STATE_IDLE -> PlaybackState.Idle
             Player.STATE_BUFFERING -> PlaybackState.Buffering

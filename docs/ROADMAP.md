@@ -6,7 +6,9 @@
 
 ---
 
-## 0. 当前基线（v0.33.0，8gen3 / Redmi K70 Pro / 120Hz / 1440×3200）
+## 0. 当前基线（v0.33.1）
+
+**8gen3 / Redmi K70 Pro / Android 16 / 120Hz / 1440×3200（v0.33.0）**
 
 | 指标 | 数值 | 来源 |
 | --- | --- | --- |
@@ -18,6 +20,17 @@
 | PixelCopy 抓帧 | ok=true，48–58ms（冻结帧链路可用） | logcat |
 | 冷启 TotalTime / 首帧 | 198–241ms / 1129–1281ms | 自动化验收 |
 | APK | ~5.4MB（R8 + Baseline Profile） | 构建 |
+
+**OnePlus 8 / Android 13 / API 33 / 90Hz / 1080×2400（v0.33.1，S-4 低端机复测）**
+
+| 指标 | 数值 | 来源 |
+| --- | --- | --- |
+| 四场景 janky | 竖滑 2.31% / 切源 2.11% / 评论 1.74% / 静止 1.50%（均 <3%） | `verification/0.33.1/` |
+| 切源 → 首帧 | 101–110ms，3/3 命中零重载 | 同上 |
+| 冷启 TotalTime / 首帧 | 378ms / 751ms | 同上 |
+| 画面正确性 | 图层 dump：修复后屏内仅主槽位带 buffer；其余槽位停屏外（修复前一次上滑有 2 个 buffer 层叠） | SurfaceFlinger dump |
+| 压力测试（75s、60 滑 + 24 切源） | FATAL 0 / ANR 0 / playerError 0；**janky 11.4%**（遗留） | 手动压测 |
+| 遗留 | 连续快滑 jank 偏高（旧机 90Hz + 设备内存压力 7.2/7.7GB 已用）；B 站 CDN 偶发 `IO_BAD_HTTP_STATUS`（已自动重解析自愈） | 如实记录 |
 
 ---
 
@@ -58,18 +71,19 @@
   1. CDN 预连接：播放器数据源切换为 `media3-datasource-okhttp`，与 API 客户端共享 OkHttp 连接池；playUrl 解析成功后立即对视频 / 音频 CDN 发起 Range 预连接（DNS+TCP+TLS 进池，播放器首次请求直接复用）；
   2. DNS 预解析：由预连接涵盖（连接池内 DNS 已解析）；
   3. playUrl 跨会话磁盘缓存：独立 prefs（TTL 45 分钟，上限 32 条，起播失败按 bvid 整组失效重解析）。
-- **M-3 视频层直通合成** —— ✅ v0.33.0 落地整合完成：
-  - 探针（v0.32.0）：原生 View 层级下位置 / alpha / visibility 三项能力全部可用，确认 v0.31.0 失败根因是「Compose graphicsLayer 的 RenderNode 属性不传播到 HWC 层」；
-  - 落地（v0.33.0）：新增 `player/SlotVideoStage.kt`——5 个固定槽位 PlayerView（SurfaceView）收进原生容器，`withFrameNanos` 帧循环把与旧 graphicsLayer 一致的轨道数学（横滑轨道 / Pager 轨道 / 角色 alpha / 黑底 / zoom / 面板上挤）逐帧同步到 View 属性；alpha 直接作用在 SurfaceView；FeedScreen 只保留占位 / 冻结帧覆盖物；`captureCurrentFrame` 走 PixelCopy（48–58ms）；
-  - 踩坑记录：Android 15+ 容器 alpha 与视图层级同步，容器 alpha=0 会与 SurfaceView.alpha 双重相乘导致整屏黑——容器 alpha 恒为 1，可见性只走 SurfaceView.alpha + 黑底控制；
-  - 回归数据：四场景 janky 0.00%、切源 6/6 零重载（65–86ms）、滑动进行中视频与 UI 严格同步（截图证据）、PixelCopy ok、FATAL 0。
+- **M-3 视频层直通合成** —— ✅ v0.33.0 落地整合；v0.33.1 修复 Android 13 兼容缺陷：
+  - 探针（v0.32.0）：原生 View 层级下位置 / alpha / visibility 三项能力全部可用，确认 v0.31.0 失败根因是「Compose graphicsLayer 的 RenderNode 属性不传播到 HWC 层」——**该结论只在 API 36 成立**；
+  - 落地（v0.33.0）：新增 `player/SlotVideoStage.kt`——5 个固定槽位 PlayerView（SurfaceView）收进原生容器，`withFrameNanos` 帧循环把轨道数学逐帧同步到 View 属性；alpha 直接作用在 SurfaceView；FeedScreen 只保留占位 / 冻结帧覆盖物；`captureCurrentFrame` 走 PixelCopy（48–58ms）；
+  - **v0.33.1 API 33 修复（OP8 实测）**：Android 13 及以下 `SurfaceView.setAlpha()` 不传播到独立 Surface 层（图层 alpha 恒为 1）→ 保留槽位停在屏内 alpha=0 却可见、角色互换 3 次后旧视频盖住新主画面（画面错乱 / 视频滑走了声音还在）。改为**位移隐藏**（不可见槽位移到屏幕下方，初始停屏外，不再用 SurfaceView.alpha），评论面板上挤位移改作用在 PlayerView 上；修复后图层 dump 屏内仅主槽位带 buffer；
+  - v0.33.1 同时修复：`syncState()` 把 Error 覆盖成 Idle 导致卡住无恢复 → `stickyMainError` + 主播放器错误自动重载（5 次退避）+ 网络恢复重载 + 预览槽位出错重解析；`MediaMetadataRetriever` 抓帧改全局单飞 + 失败备忘 + 后台释放 + 进度条不再随组合 warmUp（旧机 ANR 诱因）；
+  - 回归数据：8gen3 四场景 janky 0.00%；OP8 四场景 janky 1.50–2.31%、切源 3/3 零重载（101–110ms）、FATAL 0 / ANR 0，报告见 `verification/0.33.1/`。
 
 ## 3. 支线（工程化）
 
 - **S-1** Macrobenchmark —— ✅ 工具化完成（v0.33.0）：新增 `:benchmark` module（`BaselineProfileRule`，覆盖冷启 / 竖滑 / 切源 / 评论 / 抽屉），app 增加 `benchmark` 变体与 `<profileable android:shell>`，`tools/merge_baseline_profile.py` 合并采集产物进 `baseline-prof.txt`；运行 `./gradlew :benchmark:connectedBenchmarkAndroidTest`。
 - **S-2** 长会话 soak —— `tools/acceptance.py --soak-min N` 自动化；v0.33.0 已跑 32 分钟（结果见 verification/0.33.0/）。
-- **S-3** FeedScreen.kt（4000+ 行）拆分 —— 待做（纯工程债，改前必须全场景回归）。
-- **S-4** 低端机（OnePlus 8）复测 —— 待做。
+- **S-3** FeedScreen.kt（4000+ 行）拆分 —— 待做（OP8 连续快滑 jank 11% 与切源瞬间 30ms 级 UI 帧的主要嫌疑：整页重组；M-3 之后结构更清晰，列为下一步优先）。
+- **S-4** 低端机（OnePlus 8）复测 —— ✅ v0.33.1 完成（四场景 janky 1.50–2.31%、切源 3/3 零重载、FATAL 0 / ANR 0；遗留：重度连续快滑 jank 11.4%，受 90Hz + 系统内存压力影响）。
 
 ## 4. 验收工具
 
@@ -77,9 +91,9 @@
 
 ## 5. 下一步（按优先级）
 
-1. S-1 实跑：`connectedBenchmarkAndroidTest` 采集方法级 profile 并合并、随包验证。
-2. S-3 FeedScreen 拆分（M-3 之后结构更清晰，时机成熟）。
-3. S-4 低端机复测。
+1. S-3 FeedScreen 拆分（降低切源 / 翻页瞬间整页重组开销，目标把 OP8 连续快滑 jank 压到 <5%）。
+2. OP8 真机复测用户实际手感（画面错乱 / 视频滑走声音还在 / 闪退是否消失）。
+3. 长线评估：B 站 `playUrl` 签名 `deadline` 感知（提前重解析，压低 `IO_BAD_HTTP_STATUS` 触发率；当前靠错误自愈兜底）。
 
 ## 6. 长线
 
