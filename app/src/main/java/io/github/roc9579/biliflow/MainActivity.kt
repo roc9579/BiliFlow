@@ -31,6 +31,12 @@ class MainActivity : ComponentActivity(), KoinComponent {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // 深色全屏刷流必须强制浅色系统栏图标：Android 16 / MIUI 在 edge-to-edge +
+        // 透明状态栏下可能误判为浅色背景而把时间 / 信号渲染成黑色（黑底上不可见）
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         FrameMetricsMonitor.install(this)
         // 系统媒体会话 / 前台通知：服务与 App 共享同一个全局播放器
         startService(Intent(this, PlaybackService::class.java))

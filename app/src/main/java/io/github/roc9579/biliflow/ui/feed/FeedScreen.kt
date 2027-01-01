@@ -1,16 +1,10 @@
 package io.github.roc9579.biliflow.ui.feed
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
-import android.view.PixelCopy
-import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import androidx.activity.compose.BackHandler
@@ -66,7 +60,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -168,8 +161,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 import org.koin.compose.koinInject
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -305,20 +296,8 @@ fun FeedScreen(
     var showOutgoingBackdrop by remember { mutableStateOf(false) }
     var feedLoadedOnce by remember { mutableStateOf(false) }
     var outgoingVideo by remember { mutableStateOf<VideoItem?>(null) }
-    /** 播放器槽位各自的画面 View（API34+ SurfaceView，低版本 TextureView；角色互换不换视图） */
+    /** 播放器槽位各自的 TextureView（槽位固定绑定，角色互换不换视图） */
     val slotSurfaces = remember { arrayOfNulls<View>(controller.slotCount) }
-    // API34+ 使用 SurfaceView + PixelCopy；回调线程固定在后台，避免主线程等 GPU 读回
-    val useSurfaceVideo = remember { Build.VERSION.SDK_INT >= 34 }
-    val pixelCopyHandler = remember {
-        if (useSurfaceVideo) {
-            val thread = HandlerThread("biliflow-pixelcopy", android.os.Process.THREAD_PRIORITY_BACKGROUND)
-                .apply { start() }
-            Pair(thread, Handler(thread.looper))
-        } else null
-    }
-    DisposableEffect(pixelCopyHandler) {
-        onDispose { pixelCopyHandler?.first?.quitSafely() }
-    }
     /** 切换瞬间冻结的旧视频帧（不依赖网络封面，避免重新加载造成黑帧） */
     var outgoingFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     /** 来源切换期间新页使用虚化氛围占位（避免闪清晰大图）；竖向滑动切条则直接显示封面 / 冻结帧 */
@@ -476,10 +455,10 @@ fun FeedScreen(
     suspend fun captureCurrentFrame(): ImageBitmap? {
         val tuning = controller.tuning
         if (!tuning.captureFrames) return null
-        val surface = slotSurfaces.getOrNull(controller.currentMainSlot) ?: return null
+        val surface = slotSurfaces.getOrNull(controller.currentMainSlot) as? TextureView ?: return null
+        if (!surface.isAvailable || surface.width <= 0 || surface.height <= 0) return null
         val srcWidth = surface.width
         val srcHeight = surface.height
-        if (srcWidth <= 0 || srcHeight <= 0) return null
         val start = android.os.SystemClock.uptimeMillis()
         val frameWidth = (srcWidth / tuning.freezeFrameDivisor).coerceAtLeast(1)
         val frameHeight = (srcHeight / tuning.freezeFrameDivisor).coerceAtLeast(1)
@@ -488,36 +467,7 @@ fun FeedScreen(
         val frame = withTimeoutOrNull(150L) {
             withContext(Dispatchers.Default) {
                 runCatching {
-                    val bitmap = when (surface) {
-                        is TextureView -> {
-                            if (!surface.isAvailable) return@runCatching null
-                            surface.getBitmap(frameWidth, frameHeight) ?: return@runCatching null
-                        }
-                        is SurfaceView -> {
-                            val sv: SurfaceView = surface
-                            val copyHandler: Handler = pixelCopyHandler?.second ?: return@runCatching null
-                            val dst = Bitmap.createBitmap(frameWidth, frameHeight, Bitmap.Config.ARGB_8888)
-                            // PixelCopy.request(SurfaceView) 从主线程发起（非阻塞），回调落在后台 HandlerThread
-                            val result = withContext(Dispatchers.Main) {
-                                suspendCoroutine<Int> { cont ->
-                                    val listener = PixelCopy.OnPixelCopyFinishedListener { code ->
-                                        cont.resume(code)
-                                    }
-                                    try {
-                                        PixelCopy.request(sv, dst, listener, copyHandler)
-                                    } catch (_: Throwable) {
-                                        cont.resume(PixelCopy.ERROR_UNKNOWN)
-                                    }
-                                }
-                            }
-                            if (result != PixelCopy.SUCCESS) {
-                                dst.recycle()
-                                return@runCatching null
-                            }
-                            dst
-                        }
-                        else -> return@runCatching null
-                    }
+                    val bitmap = surface.getBitmap(frameWidth, frameHeight) ?: return@runCatching null
                     // 视频层尚未就绪 / 刚切页时可能返回全黑位图：
                     // 抽样检测整体亮度，全黑就当作抓帧失败，改用已预取的降采样封面兜底，避免黑底
                     var luminance = 0L
@@ -542,7 +492,7 @@ fun FeedScreen(
         }
         Log.d(
             TAG_PERF,
-            "captureFrame ok=${frame != null} kind=${surface.javaClass.simpleName} " +
+            "captureFrame ok=${frame != null} kind=TextureView " +
                 "size=${frameWidth}x${frameHeight} costMs=${android.os.SystemClock.uptimeMillis() - start} " +
                 "tier=${tuning.tier.label} thread=Default"
         )
@@ -2468,11 +2418,9 @@ fun FeedScreen(
                                     }
                                 }
                             }
-                            // SurfaceView 由 HWC 独立合成在 View 层级之下，任何实心背景都会盖住视频；
-                            // TextureView 模式仍保留「主角色无画面时不铺黑底」的旧语义
+                            // 主角色无画面时不铺黑底：透出下层旧页底图（切源过渡），有画面才恢复黑底
                             .background(
-                                if (useSurfaceVideo || (isMainRole && !mainLayerHasFrame))
-                                    Color.Transparent else Color.Black
+                                if (isMainRole && !mainLayerHasFrame) Color.Transparent else Color.Black
                             )
                     ) {
                         Box(

@@ -77,7 +77,7 @@ data class PlaybackTuning(
     val maxCodecInstances: Int = 8,
     /** P2-3：屏幕刷新率（Hz），高刷屏对同一帧耗时更敏感。 */
     val refreshHz: Int = 60,
-    /** P1-1：当前系统是否启用 SurfaceView 直通合成（API 34+）。 */
+    /** 渲染容器：v0.31.1 起统一 TextureView（SurfaceView 多槽位 HWC 层与 Compose 变换不同步，已回退）。 */
     val surfaceViewEnabled: Boolean = false
 ) {
     /** 设备分级允许同时存在的 ExoPlayer 总数上限：主槽位 + 预览 / 保留 + 来源待命槽位 + 预载路。 */
@@ -130,7 +130,7 @@ object DeviceTuning {
             screenHeightPx = screenH,
             maxCodecInstances = maxCodecInstances,
             refreshHz = refreshHz,
-            surfaceViewEnabled = android.os.Build.VERSION.SDK_INT >= 34
+            surfaceViewEnabled = false
         )
     }
 

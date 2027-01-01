@@ -28,13 +28,16 @@ class FrameThumbnailLoader(private val url: String) {
     /** setDataSource 超时 / 失败后不再重试，避免每次取帧都卡在一个不可达的流上 */
     @Volatile
     private var failed = false
+    /** 异步释放后不再接受 warmUp / frameAt（避免线程池关闭时的 rejected 警告） */
+    @Volatile
+    private var released = false
     private val sourceExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "BiliFlowThumb").apply { isDaemon = true }
     }
 
     private fun ensureRetriever(): MediaMetadataRetriever? {
         retriever?.let { return it }
-        if (failed) return null
+        if (failed || released) return null
         val cand = MediaMetadataRetriever()
         val started = android.os.SystemClock.uptimeMillis()
         val ok = runCatching {
@@ -51,7 +54,9 @@ class FrameThumbnailLoader(private val url: String) {
             future.get(2600L, java.util.concurrent.TimeUnit.MILLISECONDS)
             true
         }.getOrElse {
-            Log.w("BiliFlowPlayback", "thumb setDataSource failed: ${it.message}")
+            if (released) return null
+            // 部分 DASH / 签名流不支持 MediaMetadataRetriever，属于预览功能的预期降级，不打 warning
+            Log.d("BiliFlowPlayback", "thumb setDataSource failed: ${it.message}")
             false
         }
         if (!ok) {
@@ -68,6 +73,7 @@ class FrameThumbnailLoader(private val url: String) {
     /** 预热：提前建好 Retriever（首次 setDataSource 需要探测 / 下载头部，可能耗时 1~2s），
      *  长按进入精准调节时就能直接取帧，不再等首次探测。 */
     fun warmUp() {
+        if (released) return
         kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { ensureRetriever() }
     }
 
@@ -76,6 +82,7 @@ class FrameThumbnailLoader(private val url: String) {
      * @param exact true 用精确帧（OPTION_CLOSEST），false 用最近关键帧（OPTION_CLOSEST_SYNC，快）
      */
     suspend fun frameAt(timeMs: Long, targetHeightPx: Int, exact: Boolean): ImageBitmap? {
+        if (released) return null
         val safeMs = timeMs.coerceAtLeast(0L)
         val key = "${if (exact) "e" else "k"}_${safeMs}_${targetHeightPx.coerceAtLeast(1)}"
         cache.get(key)?.let { return it }
@@ -107,6 +114,7 @@ class FrameThumbnailLoader(private val url: String) {
     }
 
     fun release() {
+        released = true
         runCatching { retriever?.release() }
         retriever = null
         failed = false
