@@ -20,7 +20,9 @@ data class VideoItem(
     val durationSec: Int = 0,
     val aid: Long = 0L,
     val cid: Long = 0L,
-    val bvid: String = ""
+    val bvid: String = "",
+    /** 推荐追踪 id：官方推荐卡片下发，用于「不感兴趣」负反馈与观看心跳归因。 */
+    val trackId: String = ""
 )
 
 /** 一条评论；replies 为楼中楼预览，rootId 表示回复所属主评论，replyCount 为回复总数。 */

@@ -2063,12 +2063,16 @@ fun FeedScreen(
         }
     }
 
-    /** 不喜欢：本地过滤掉当前视频并提示（「更多」面板与简介页签共用）。 */
+    /** 不喜欢：本地过滤掉当前视频并提示，同时向官方推荐反馈负样本（「这个内容」），让后续推荐减少类似内容。 */
     fun markNotInterested() {
         val video = currentVideo ?: return
         dislikedIds = dislikedIds + video.id
         feedItems = feedItems.filter { it.id != video.id }
         notice = "已标记为不喜欢"
+        scope.launch {
+            val reported = try { activeRepository.dislike(video, reasonId = 1) } catch (_: Exception) { false }
+            if (reported) notice = "已反馈「不感兴趣」，将减少类似内容推荐"
+        }
     }
 
     /** 投币 1 枚（「更多」面板与简介页签共用，登录 / 错误提示统一走 performInteraction）。 */
@@ -2355,6 +2359,79 @@ fun FeedScreen(
                 if (video.bvid.isNotEmpty()) settings.saveProgress(video.bvid, positionMs)
                 try { activeRepository.reportHistory(video, positionMs / 1000L) } catch (_: Exception) { }
             }
+        }
+    }
+
+    // ---------- 观看行为心跳（v0.36.0）----------
+    // 与官方 H5 播放器一致的 /x/report/web/heartbeat：首帧(1) / 每 15s(0) / 暂停(2) / 续播(3) / 切走退出(4)。
+    // 上报真实播放时长与最大进度，让官方推荐画像看到观看信号（未登录时仓库层静默跳过）。
+    fun watchPositionSec(): Long = (controller.player.currentPosition / 1000L).coerceAtLeast(0L)
+    fun watchDurationSec(video: VideoItem): Long =
+        if (video.durationSec > 0) video.durationSec.toLong()
+        else (controller.player.duration / 1000L).coerceAtLeast(0L)
+    suspend fun reportHeartbeat(
+        repo: FeedRepository,
+        video: VideoItem,
+        snap: WatchHeartbeatTracker.Snapshot,
+        durationSec: Long
+    ) {
+        try {
+            repo.reportWatchHeartbeat(
+                video = video,
+                playType = snap.playType,
+                playedSec = snap.playedSec,
+                realtimeSec = snap.realtimeSec,
+                startTsSec = snap.startTsSec,
+                videoDurationSec = durationSec,
+                lastProgressSec = snap.lastProgressSec,
+                maxProgressSec = snap.maxProgressSec,
+                session = snap.sessionId
+            )
+        } catch (_: Exception) { }
+    }
+    // 每个视频独立一份会话状态：切换视频后旧 effect 的 finally 仍持有旧 tracker，互不干扰
+    val watchTracker = remember(currentVideo?.id) {
+        WatchHeartbeatTracker(videoId = currentVideo?.id.orEmpty())
+    }
+    val latestPlayStateForHeartbeat by rememberUpdatedState(playState)
+    val latestRepoForHeartbeat by rememberUpdatedState(activeRepository)
+    // 15s 定时心跳 + 切走时退出上报
+    LaunchedEffect(currentVideo?.id) {
+        val video = currentVideo ?: return@LaunchedEffect
+        val tracker = watchTracker
+        val repo = latestRepoForHeartbeat
+        try {
+            while (true) {
+                delay(15_000L)
+                if (latestPlayStateForHeartbeat is PlayState.Playing) {
+                    tracker.onTick(watchPositionSec())?.let { snap ->
+                        reportHeartbeat(repo, video, snap, watchDurationSec(video))
+                    }
+                }
+            }
+        } finally {
+            tracker.onExit(watchPositionSec())?.let { snap ->
+                withContext(NonCancellable) {
+                    reportHeartbeat(repo, video, snap, watchDurationSec(video))
+                }
+            }
+        }
+    }
+    // 首帧 / 暂停 / 续播：playState 变化即时上报
+    LaunchedEffect(playState, currentVideo?.id) {
+        val video = currentVideo ?: return@LaunchedEffect
+        val snap = when (playState) {
+            is PlayState.Playing -> watchTracker.onPlaying(
+                watchPositionSec(),
+                System.currentTimeMillis() / 1000L
+            )
+            is PlayState.Paused -> watchTracker.onPaused(watchPositionSec())
+            else -> null
+        }
+        if (snap != null) {
+            val repo = activeRepository
+            val durationSec = watchDurationSec(video)
+            scope.launch { reportHeartbeat(repo, video, snap, durationSec) }
         }
     }
 

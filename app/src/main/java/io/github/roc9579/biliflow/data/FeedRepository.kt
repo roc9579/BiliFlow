@@ -130,6 +130,32 @@ interface FeedRepository {
     /** 上报观看进度（用于官方历史与续播）；失败静默忽略，不影响播放。 */
     suspend fun reportHistory(video: VideoItem, progressSec: Long): Boolean = false
 
+    /**
+     * 「不感兴趣」：向官方推荐反馈提交负样本（reasonId：1=这个内容，4=不想看此 UP 主），
+     * 让官方推荐减少相似内容。未登录或上报失败返回 false（本地过滤仍生效，不影响刷流）。
+     */
+    suspend fun dislike(video: VideoItem, reasonId: Int = 1): Boolean = false
+
+    /**
+     * 观看行为心跳（官方 H5/Web 播放器同款 /x/report/web/heartbeat）：
+     * 上报真实播放时长与进度，作为官方推荐画像的观看信号。
+     * playType：1=首帧开始，0=定时（15s），2=暂停，3=续播，4=退出；失败静默返回 false。
+     */
+    suspend fun reportWatchHeartbeat(
+        video: VideoItem,
+        playType: Int,
+        playedSec: Long,
+        realtimeSec: Long,
+        startTsSec: Long,
+        videoDurationSec: Long,
+        lastProgressSec: Long,
+        maxProgressSec: Long,
+        session: String,
+        quality: Int = 0,
+        fromSpmid: String = "tm.recommend.0.0",
+        spmid: String = "main.videodetail.0.0"
+    ): Boolean = false
+
     /** 「换一批」：把官方推荐流的翻页起点前移，下一页按官方顺序消费新一批内容。 */
     suspend fun refreshFeed(): Boolean = false
 

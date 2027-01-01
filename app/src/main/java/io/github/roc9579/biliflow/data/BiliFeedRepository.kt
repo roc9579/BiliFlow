@@ -1,6 +1,7 @@
 package io.github.roc9579.biliflow.data
 
 import io.github.roc9579.biliflow.data.model.AuthorProfile
+import io.github.roc9579.biliflow.data.model.BvId
 import io.github.roc9579.biliflow.data.model.CommentItem
 import io.github.roc9579.biliflow.data.model.CommentPage
 import io.github.roc9579.biliflow.data.model.CustomFeedSpec
@@ -23,16 +24,18 @@ import io.github.roc9579.biliflow.data.remote.BuvidProvider
 import io.github.roc9579.biliflow.data.remote.CredentialStore
 import io.github.roc9579.biliflow.data.remote.DanmakuXmlParser
 import io.github.roc9579.biliflow.data.remote.WbiSigner
+import io.github.roc9579.biliflow.util.AppLog
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * M2 真实数据源：只调用 Web 端公开接口，按官方返回顺序消费内容，不自建推荐算法。
+ * 真实数据源：消费官方分发顺序的内容，不自建推荐算法。
  *
  * 能力边界：
+ * - 推荐流优先走官方 App 首页推荐（/x/v2/feed/index，App 签名 + 本机 buvid），失败自动回退 Web 推荐；
  * - 免登录：热门流、推荐流、只读评论、低清播放地址；
- * - 需登录：点赞、发表评论、关注流（写操作必须用户主动授权）；
- * - 不做：App 私有签名、grpc 私有协议、风控绕过、付费/会员清晰度、下载与去广告。
+ * - 需登录：点赞、发表评论、关注流、推荐负反馈、观看心跳（写操作必须用户主动授权或在正常播放时上报）；
+ * - 不做：grpc 私有协议、设备指纹伪造、风控绕过、付费/会员清晰度、下载与去广告。
  */
 class BiliFeedRepository(
     private val api: BiliApiClient,
@@ -61,13 +64,34 @@ class BiliFeedRepository(
     }
 
     /**
-     * 推荐流请求序号：与官方页面一致，每次请求递增 1 并同时写入 fresh_idx / fresh_idx_1h
+     * 推荐流（v0.36.0）：优先走官方 App 首页推荐接口 /x/v2/feed/index，
+     * 返回内容与官方 App 同一套推荐分发（带 track_id，可用于负反馈与心跳归因）；
+     * 接口异常或全部卡片被过滤时回退 Web 端推荐流，保证刷流不中断。
+     */
+    private suspend fun recommend(page: Int, pageSize: Int): List<VideoItem> {
+        if (page <= 1) appFeedCursor = null
+        val appItems = try {
+            appRecommend(pageSize)
+        } catch (e: Exception) {
+            AppLog.w(TAG, "app feed failed, fallback to web rcmd: ${e.message}")
+            null
+        }
+        if (!appItems.isNullOrEmpty()) {
+            AppLog.d(TAG, "app feed ok n=${appItems.size} track=${appItems.first().trackId.isNotEmpty()}")
+            return appItems
+        }
+        AppLog.d(TAG, "app feed empty, fallback to web rcmd")
+        return webRecommend(pageSize)
+    }
+
+    /**
+     * 推荐流请求序号（Web 回退流）：与官方页面一致，每次请求递增 1 并同时写入 fresh_idx / fresh_idx_1h
      * （官方把 fresh_idx 当作刷新序号而非条目偏移），服务端据此返回下一批推荐；
      * 「换一批」等再次请求也自然递增，不需要额外偏移。
      */
     private var recommendFreshIdx = 0
 
-    private suspend fun recommend(page: Int, pageSize: Int): List<VideoItem> {
+    private suspend fun webRecommend(pageSize: Int): List<VideoItem> {
         recommendFreshIdx += 1
         val idx = recommendFreshIdx
         val params = mapOf(
@@ -83,6 +107,104 @@ class BiliFeedRepository(
         )
         val json = api.getSigned(BiliEndpoints.RCMD, signer.signQuery(params))
         return parseList(json.optJSONObject("data")?.optJSONArray("item"))
+    }
+
+    // ---------- 官方 App 首页推荐（v0.36.0） ----------
+
+    /** App 推荐游标：null 表示新一轮首请求（idx=0、pull=true），否则为上一批返回的末条 idx。 */
+    private var appFeedCursor: String? = null
+
+    /**
+     * App 首页推荐：每批 10 条，按官方返回的 idx 游标翻页；循环补足到一页数量。
+     * 过滤横幅 / 直播 / 番剧等非 av 卡片，只把普通视频卡片转成刷流条目。
+     */
+    private suspend fun appRecommend(pageSize: Int): List<VideoItem> {
+        buvid.ensure()
+        val result = ArrayList<VideoItem>(pageSize)
+        var attempts = 0
+        while (result.size < pageSize && attempts < APP_FEED_MAX_REQUESTS) {
+            attempts += 1
+            val fresh = appFeedCursor == null
+            val nowSec = System.currentTimeMillis() / 1000L
+            val params = buildMap {
+                put("build", APP_BUILD)
+                put("mobi_app", "android")
+                put("platform", "android")
+                put("device_name", APP_DEVICE_NAME)
+                put("device_type", "0")
+                put("network", "wifi")
+                put("buvid", credentials.buvid3())
+                put("c_locale", "zh-Hans_CN")
+                put("s_locale", "zh-Hans_CN")
+                put("login_event", "0")
+                put("open_event", if (fresh) "cold" else "")
+                put("pull", if (fresh) "true" else "false")
+                put("idx", appFeedCursor ?: "0")
+                put("column", "2")
+                put("autoplay_card", "11")
+                put("fnval", "16")
+                put("fnver", "0")
+                put("fourk", "1")
+                put("qn", "32")
+                put("recsys_mode", "0")
+                put("disable_rcmd", "0")
+                put("auto_refresh_state", "1")
+                put("column_timestamp", nowSec.toString())
+                put("flush", "6")
+                put("interest_id", "0")
+                put("old_pegasus", "1")
+                put("player_net", "1")
+                put("https_url_req", "0")
+                put("inline_danmaku", "2")
+                put("inline_sound", "1")
+                put("channel", "master")
+            }
+            val json = api.getAppSigned(BiliEndpoints.APP_FEED_INDEX, params)
+            val items = json.optJSONObject("data")?.optJSONArray("items") ?: break
+            if (items.length() == 0) {
+                appFeedCursor = null
+                break
+            }
+            var lastIdx: String? = null
+            for (i in 0 until items.length()) {
+                val obj = items.optJSONObject(i) ?: continue
+                obj.optString("idx").takeIf { it.isNotEmpty() }?.let { lastIdx = it }
+                obj.toAppFeedVideoItem()?.let { result.add(it) }
+            }
+            appFeedCursor = lastIdx
+            if (lastIdx == null) break
+        }
+        return result.distinctBy { it.id }
+    }
+
+    /** App 推荐卡片 → 刷流条目：只取卡片字段，缺失的计数保持 0（进入播放页后由 view 接口补齐）。 */
+    private fun JSONObject.toAppFeedVideoItem(): VideoItem? {
+        if (optString("goto") != "av") return null
+        val player = optJSONObject("player_args")
+        val args = optJSONObject("args")
+        val aid = optLong("param").takeIf { it > 0L }
+            ?: player?.optLong("aid")?.takeIf { it > 0L }
+            ?: args?.optLong("aid")?.takeIf { it > 0L }
+            ?: return null
+        val bvid = BvId.fromAid(aid)
+        if (bvid.isEmpty()) return null
+        val author = args?.optString("up_name").orEmpty()
+            .ifEmpty { optJSONObject("desc_button")?.optString("text").orEmpty() }
+            .ifEmpty { "UP 主" }
+        val duration = player?.optInt("duration")?.takeIf { it > 0 }
+            ?: parseDurationText(optString("cover_right_text"))
+        return VideoItem(
+            id = bvid,
+            bvid = bvid,
+            aid = aid,
+            cid = player?.optLong("cid") ?: 0L,
+            title = optString("title"),
+            author = author,
+            authorMid = args?.optLong("up_id") ?: 0L,
+            coverUrl = optString("cover").ifEmpty { optString("pic") }.https(),
+            durationSec = duration,
+            trackId = optString("track_id")
+        )
     }
 
     // 关注动态按官方 offset 顺序翻页，不排序、不加权、不自建推荐
@@ -175,7 +297,8 @@ class BiliFeedRepository(
             coverUrl = optString("pic").https(),
             likeCount = stat?.optInt("like") ?: 0,
             commentCount = stat?.optInt("reply") ?: 0,
-            durationSec = optInt("duration")
+            durationSec = optInt("duration"),
+            trackId = optString("track_id")
         )
     }
 
@@ -900,6 +1023,97 @@ class BiliFeedRepository(
         } catch (_: Exception) { false }
     }
 
+    /**
+     * 官方推荐「不感兴趣」负样本（v0.36.0）：与 Web 首页同款 feedback/dislike 接口，
+     * 字段对齐官方脚本（app_id=100 / platform=5 / spmid / goto / id=aid / 作者 mid / track_id / reason_id）。
+     * 需要登录；失败静默返回 false，本地过滤仍然生效。
+     */
+    override suspend fun dislike(video: VideoItem, reasonId: Int): Boolean {
+        if (!credentials.isLoggedIn) return false
+        val aid = archiveAid(video)
+        if (aid <= 0L) return false
+        return try {
+            api.postForm(BiliEndpoints.FEEDBACK_DISLIKE, mapOf(
+                "app_id" to "100",
+                "platform" to "5",
+                "from_spmid" to "",
+                "spmid" to "333.1007.0.0",
+                "goto" to "av",
+                "id" to aid.toString(),
+                "mid" to video.authorMid.toString(),
+                "track_id" to video.trackId,
+                "feedback_page" to "1",
+                "reason_id" to reasonId.toString(),
+                "csrf" to credentials.csrf()
+            ))
+            AppLog.d(TAG, "dislike reported aid=$aid reason=$reasonId")
+            true
+        } catch (e: Exception) {
+            AppLog.w(TAG, "dislike report failed aid=$aid: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * 观看行为心跳（v0.36.0）：官方 H5 播放器同款 /x/report/web/heartbeat。
+     * 只有登录态上报（未登录不产生账号行为），参数含义见 FeedRepository.reportWatchHeartbeat。
+     */
+    override suspend fun reportWatchHeartbeat(
+        video: VideoItem,
+        playType: Int,
+        playedSec: Long,
+        realtimeSec: Long,
+        startTsSec: Long,
+        videoDurationSec: Long,
+        lastProgressSec: Long,
+        maxProgressSec: Long,
+        session: String,
+        quality: Int,
+        fromSpmid: String,
+        spmid: String
+    ): Boolean {
+        if (!credentials.isLoggedIn) return false
+        val aid = archiveAid(video)
+        val cid = if (video.cid > 0L) video.cid else view(video.bvid)?.optLong("cid") ?: 0L
+        if (aid <= 0L || cid <= 0L) return false
+        return try {
+            api.postForm(BiliEndpoints.WEB_HEARTBEAT, mapOf(
+                "aid" to aid.toString(),
+                "cid" to cid.toString(),
+                "bvid" to video.bvid,
+                "mid" to credentials.mid().toString(),
+                "csrf" to credentials.csrf(),
+                "played_time" to playedSec.toString(),
+                "realtime" to realtimeSec.toString(),
+                "real_played_time" to realtimeSec.toString(),
+                "start_ts" to startTsSec.toString(),
+                "type" to "3",
+                "dt" to "7",
+                "play_type" to playType.toString(),
+                "refer" to "",
+                "quality" to quality.toString(),
+                "video_duration" to videoDurationSec.toString(),
+                "last_play_progress_time" to lastProgressSec.toString(),
+                "max_play_progress_time" to maxProgressSec.toString(),
+                "session" to session,
+                "statistics[appId]" to "100",
+                "statistics[platform]" to "6",
+                "mobi_app" to "web",
+                "device" to "h5",
+                "platform" to "web",
+                "spmid" to spmid,
+                "from_spmid" to fromSpmid
+            ))
+            if (playType != 0) {
+                AppLog.d(TAG, "heartbeat ok type=$playType played=${playedSec}s realtime=${realtimeSec}s max=${maxProgressSec}s")
+            }
+            true
+        } catch (e: Exception) {
+            AppLog.w(TAG, "watch heartbeat failed play_type=$playType aid=$aid: ${e.message}")
+            false
+        }
+    }
+
     // ---------- 临时刷流来源：搜索 / UP 主投稿 / 历史 / 稍后再看 / 收藏夹 ----------
 
     /** 官方历史 IFS 游标：max / view_at / business 三元组共同决定下一页，首页从 0 开始实时拉取。 */
@@ -1038,7 +1252,8 @@ class BiliFeedRepository(
             coverUrl = optString("cover").https(),
             likeCount = stat?.optInt("like") ?: 0,
             commentCount = stat?.optInt("reply") ?: 0,
-            durationSec = optInt("duration")
+            durationSec = optInt("duration"),
+            trackId = optString("track_id")
         )
     }
 
@@ -1181,6 +1396,15 @@ class BiliFeedRepository(
         startsWith("//") -> "https:$this"
         startsWith("http://") -> replaceFirst("http://", "https://")
         else -> this
+    }
+
+    private companion object {
+        const val TAG = "BiliFlowFeed"
+        /** 官方 Android 客户端版本号（8.49.0）与设备名：仅作为请求参数，不伪造指纹。 */
+        const val APP_BUILD = "8490300"
+        const val APP_DEVICE_NAME = "Pixel 2 XL"
+        /** 一页最多请求次数：App 推荐每批 10 条，过滤非视频卡片后循环补足 pageSize。 */
+        const val APP_FEED_MAX_REQUESTS = 4
     }
 }
 

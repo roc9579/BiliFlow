@@ -117,6 +117,8 @@ class CredentialStore(context: Context) {
     }
 
     fun hasBuvid(): Boolean = !get("buvid3").isNullOrEmpty()
+    /** 设备指纹 buvid3：App 端推荐接口参数与匿名请求标识。 */
+    fun buvid3(): String = get("buvid3").orEmpty()
     val isLoggedIn: Boolean get() = !get("SESSDATA").isNullOrEmpty()
     fun csrf(): String = get("bili_jct").orEmpty()
     fun mid(): Long = get("DedeUserID")?.toLongOrNull() ?: 0L

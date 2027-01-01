@@ -104,8 +104,15 @@
 ## 5. 下一步（按优先级）
 
 1. **S-3 FeedScreen 拆分**（降低切源 / 翻页瞬间整页重组开销）：OP8 四场景 janky 仍 2.3–4.3%（v0.33.1 为 1.5–2.3%，v0.35.0 未触及滑动热路径），拆出页面 UI 子组件并把状态读取下沉到页面 lambda，目标把 OP8 连续快滑 jank 压到 <3%。
-2. **用户真机复测 v0.35.0**：重点手感（帧队列方向、倍速 0.5x/4x、静音玻璃按钮位置与遮挡、自动连播、连续滑动是否还有播放失败 / 旧声音 / 旧画面残留）。
+2. **用户真机复测 v0.36.0**：推荐流是否与官方 App 观感一致、播放时长 / 暂停续播 / 切走心跳与「不喜欢」负反馈是否让后续推荐更快变化；关注 OP8 连续快滑 jank 与 App 推荐接口在弱网下的回退体验。
 3. 长线评估：B 站 playUrl 其它不稳定节点识别（真机日志已见 mcdn、mountaintoys；后续遇到新节点继续加入不可靠名单，保持 FailoverDataSource 兜底）。
+
+## 5.0 功能迭代归档（v0.36.0）
+
+- 推荐流新增官方 App 首页推荐通道（`app.bilibili.com/x/v2/feed/index`，App 签名）；`idx` 游标翻页、每批 10 条循环补足 20 条；`goto=av` 卡片解析并按现行算法 aid→bvid；异常 / 空结果回退 Web 推荐流。
+- 「不喜欢」改调官方负反馈 `POST /x/web-interface/feedback/dislike`（reason_id=1；带 aid / 作者 mid / track_id / csrf），本地过滤不变。
+- 新增观看行为心跳 `POST /x/report/web/heartbeat`（`WatchHeartbeatTracker`：首帧 1 / 15s 0 / 暂停 2 / 续播 3 / 切走 4）；上报 played_time、realtime、max_play_progress_time、session 等；未登录跳过。
+- 真机实测：`app feed ok n=20 track=true`、心跳 1/2/3/4 全 code=0、`dislike reported aid=117867861316016 reason=1`；验收 janky 2.83/2.64/2.22/1.91%、FATAL 0。
 
 ## 5.1 功能迭代归档（v0.35.6）
 

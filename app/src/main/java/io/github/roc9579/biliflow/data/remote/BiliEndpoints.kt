@@ -1,16 +1,19 @@
 package io.github.roc9579.biliflow.data.remote
 
 /**
- * B 站 Web 端公开接口集中管理。
+ * B 站公开接口集中管理。
  *
- * 只登记浏览器正常访问会用到的公开路径，不含 App 私有签名、grpc 私有协议、
- * 风控绕过、付费内容或会员清晰度相关能力；接口变动时只需维护这一处。
+ * Web 端公开路径 + 官方 App 端公开 HTTP 接口（首页推荐 / 观看反馈，v0.36.0 起）。
+ * 不含 grpc 私有协议、设备指纹伪造、风控绕过、付费内容或会员清晰度相关能力；接口变动时只需维护这一处。
  */
 object BiliEndpoints {
     const val API = "https://api.bilibili.com"
+    const val APP = "https://app.bilibili.com"
     const val PASSPORT = "https://passport.bilibili.com"
 
     const val NAV = "/x/web-interface/nav"
+    /** App 首页推荐流：与官方客户端同源，返回卡片带 track_id，需 appkey/ts/sign 签名（AppApiSigner）。 */
+    const val APP_FEED_INDEX = "/x/v2/feed/index"
     const val FINGER_SPI = "/x/frontend/finger/spi"
     const val RCMD = "/x/web-interface/wbi/index/top/feed/rcmd"
     const val POPULAR = "/x/web-interface/popular"
@@ -60,6 +63,10 @@ object BiliEndpoints {
     const val SEASON_ARCHIVES = "/x/polymer/web-space/seasons_archives_list"
     const val PAGELIST = "/x/player/pagelist"
     const val HISTORY_REPORT = "/x/v2/history/report"
+    /** 推荐「不感兴趣」反馈：官方 Web 首页同款负样本接口（需登录 + csrf）。 */
+    const val FEEDBACK_DISLIKE = "/x/web-interface/feedback/dislike"
+    /** 观看行为心跳：官方 H5/Web 播放器同款（首帧 + 每 15s + 暂停/续播/退出，需登录 + csrf）。 */
+    const val WEB_HEARTBEAT = "/x/report/web/heartbeat"
 
     /** 桌面浏览器 UA；与 Web 端正常访问保持一致，不伪装官方 App。 */
     const val UA =

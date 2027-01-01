@@ -28,7 +28,9 @@ class BiliApiClient(private val credentials: CredentialStore) {
         .readTimeout(15, TimeUnit.SECONDS)
         .addInterceptor { chain ->
             val request = chain.request()
-            val builder = request.newBuilder().header("User-Agent", BiliEndpoints.UA)
+            val builder = request.newBuilder()
+            // 显式传入 UA（如 App 端接口）时保留，其余统一使用桌面浏览器 UA
+            if (request.header("User-Agent") == null) builder.header("User-Agent", BiliEndpoints.UA)
             // 默认 Referer/Origin 只施加于 B 站自有域名，避免污染其它来源的请求
             if (usesBiliHeaders(request.url.host)) {
                 builder.header("Referer", BiliEndpoints.REFERER)
@@ -103,6 +105,20 @@ class BiliApiClient(private val credentials: CredentialStore) {
             .encodedQuery(encodedQuery)
             .build()
         requestJson(Request.Builder().url(url).get().build()).also { checkCode(it) }
+    }
+
+    /** App 端签名 GET（appkey / ts / sign）：用于官方 App 首页推荐等接口，UA 与官方客户端一致。 */
+    suspend fun getAppSigned(path: String, params: Map<String, String>): JSONObject = withContext(Dispatchers.IO) {
+        val url = (BiliEndpoints.APP + path).toHttpUrl().newBuilder()
+            .encodedQuery(AppApiSigner.signedQuery(params))
+            .build()
+        requestJson(
+            Request.Builder()
+                .url(url)
+                .header("User-Agent", AppApiSigner.APP_UA)
+                .get()
+                .build()
+        ).also { checkCode(it) }
     }
 
     /** 写操作表单提交（点赞 / 发评论）。 */
