@@ -56,6 +56,8 @@ class BiliApiClient(private val credentials: CredentialStore) {
                 .header("Range", "bytes=0-0")
                 .build()
             val call = client.newCall(request)
+            // 预连接只是优化：单次最多等 2.5s（连接超时 4s 更久会拖住调用方协程）
+            call.timeout().timeout(2_500, TimeUnit.MILLISECONDS)
             val response = call.execute()
             response.use { resp ->
                 if (resp.code == 206) {

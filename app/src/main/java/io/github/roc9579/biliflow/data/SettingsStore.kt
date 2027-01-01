@@ -21,6 +21,11 @@ class SettingsStore(context: Context) {
     val revision: Int get() = _revision.intValue
     private fun bump() { _revision.intValue++ }
 
+    /** 进入应用时是否默认静音（v0.35.0 加入设置，默认开启；静音态可点音频栏右侧玻璃静音按钮或按音量键解除）。 */
+    var defaultMuted: Boolean
+        get() = prefs.getBoolean(KEY_DEFAULT_MUTED, true)
+        set(value) { prefs.edit().putBoolean(KEY_DEFAULT_MUTED, value).apply(); bump() }
+
     /** 当前视频播完后是否自动切到下一条（关闭则停在结束帧）。 */
     var autoPlayNext: Boolean
         get() = prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true)
@@ -155,6 +160,7 @@ class SettingsStore(context: Context) {
 
     private companion object {
         const val KEY_AUTO_PLAY_NEXT = "auto_play_next"
+        const val KEY_DEFAULT_MUTED = "default_muted"
         const val KEY_PIP_ENABLED = "pip_enabled"
         const val KEY_BACKGROUND_PLAY = "background_play_enabled"
         const val KEY_DEFAULT_QUALITY = "default_quality"

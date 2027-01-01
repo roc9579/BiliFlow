@@ -98,11 +98,18 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
     private fun diskCacheGet(key: String): PlayStreams? {
         val raw = diskCachePrefs.getString(key, null) ?: return null
         val timestamp = diskCachePrefs.getLong("$key.t", 0L)
-        if (timestamp <= 0L || System.currentTimeMillis() - timestamp > diskCacheTtlMs) {
+        val now = System.currentTimeMillis()
+        if (timestamp <= 0L || now - timestamp > diskCacheTtlMs) {
             diskCachePrefs.edit().remove(key).remove("$key.t").apply()
             return null
         }
-        return PlayStreams.fromJson(raw)
+        val parsed = PlayStreams.fromJson(raw)
+        // 签名 URL 自带 deadline：接近 / 超过失效时间直接作废重新解析（比固定 TTL 更准）
+        if (parsed == null || parsed.isExpired(now)) {
+            diskCachePrefs.edit().remove(key).remove("$key.t").apply()
+            return null
+        }
+        return parsed
     }
 
     private fun diskCachePut(key: String, streams: PlayStreams) {
@@ -173,8 +180,13 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
         val key = cacheKey(video, partCid, qn)
         val hit = cachedPlayUrl(video, partCid, qn)
         if (hit != null) {
-            Log.d(TAG, "playUrl HIT key=$key player=${System.identityHashCode(player)}")
-            return hit
+            if (!hit.isExpired()) {
+                Log.d(TAG, "playUrl HIT key=$key player=${System.identityHashCode(player)}")
+                return hit
+            }
+            // 内存缓存里的签名地址已过期：作废后重新解析（旧实现内存缓存无过期检查，长会话必 403）
+            synchronized(urlCache) { urlCache.remove(key) }
+            Log.d(TAG, "playUrl EXPIRED key=$key player=${System.identityHashCode(player)}")
         }
         diskCacheGet(key)?.let { fromDisk ->
             synchronized(urlCache) { urlCache[key] = fromDisk }
@@ -205,8 +217,9 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
     private fun preconnectCdn(streams: PlayStreams) {
         viewModelScope.launch(Dispatchers.IO) {
             kotlinx.coroutines.withTimeoutOrNull(4_000L) {
-                apiClient.preconnect(streams.videoUrl)
-                streams.audioUrl?.takeIf { it.isNotEmpty() }?.let { apiClient.preconnect(it) }
+                // 只预连接排序后的首选地址（非 mcdn 优先）；故障切换由播放器 FailoverDataSource 兜底
+                apiClient.preconnect(streams.allVideoUrls.firstOrNull() ?: streams.videoUrl)
+                streams.allAudioUrls.firstOrNull()?.let { apiClient.preconnect(it) }
             }
         }
     }

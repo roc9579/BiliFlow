@@ -37,7 +37,10 @@ class SlotVideoStage(context: Context, val slotCount: Int) : FrameLayout(context
             useController = false
             // 首帧渲染前黑色快门改透明：加载阶段让下层占位 / 旧页底图透出，避免黑屏
             setShutterBackgroundColor(Color.TRANSPARENT)
-            setKeepContentOnPlayerReset(true)
+            // v0.35.0：不再在 reset / stop 时保留旧帧（旧值为 true）。切页回退主槽位重载时旧视频
+            // 画面会留在 SurfaceView 上，从新视频更窄的画幅上下黑边露出来（用户截图「上一个视频的画面残留」）；
+            // 画面过渡统一交给 Compose 占位（当前视频冻结帧 / 封面），stop() 后旧帧立即清空
+            setKeepContentOnPlayerReset(false)
         }
     }
     private val backingColors = IntArray(slotCount) { Color.BLACK }

@@ -1,11 +1,13 @@
 package io.github.roc9579.biliflow.player
 
 import android.content.Context
+import android.net.Uri
 import android.os.SystemClock
 import io.github.roc9579.biliflow.util.AppLog as Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
@@ -16,6 +18,7 @@ import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -171,7 +174,7 @@ private class SlotLoadControl(tuning: PlaybackTuning) : LoadControl {
  */
 class PlayerController(
     context: Context,
-    settings: SettingsStore? = null,
+    private val settings: SettingsStore? = null,
     /**
      * 播放器 CDN 数据源用的 OkHttp Call.Factory（M-2）：与 API 客户端共享连接池，
      * playUrl 解析后的 CDN 预连接（DNS+TCP+TLS）可直接被播放器首次请求复用，省去建连开销。
@@ -254,10 +257,11 @@ class PlayerController(
     private var currentSpeed = 1f
 
     /**
-     * 静音状态（v0.34.0）：进入应用默认静音，音频行右侧显示静音图标；
-     * 点击图标或在静音态按音量加减键解除静音（不持久化，每次启动重新静音）。
+     * 静音状态（v0.34.0 默认静音；v0.35.0 加入设置「默认静音」）：启动时按
+     * [SettingsStore.defaultMuted] 初始化（默认开启）；静音态下右侧显示磨砂玻璃静音按钮，
+     * 点击按钮或在静音态按音量加减键解除静音（会话内状态，不覆盖设置）。
      */
-    private val _muted = MutableStateFlow(true)
+    private val _muted = MutableStateFlow(settings?.defaultMuted ?: true)
     val muted: StateFlow<Boolean> = _muted.asStateFlow()
 
     /** 切换静音：只让当前主槽位在非静音时出声，其余槽位（预览 / 保留 / 待命 / 预载）恒静音。 */
@@ -528,13 +532,26 @@ class PlayerController(
             }
         }
 
-        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+        override fun onPlayerError(error: PlaybackException) {
+            // v0.35.0：日志带完整 cause 链（旧日志只有 ExoPlaybackException 的通用文案「Source error」，
+            // 真机排查才发现是 mcdn 节点 ECONNREFUSED / 403）；界面提示换成可读中文
+            val detail = buildString {
+                append(error.errorCodeName)
+                var cause: Throwable? = error.cause
+                var depth = 0
+                while (cause != null && depth < 3) {
+                    append(" <- ").append(cause.javaClass.simpleName)
+                    cause.message?.let { append(": ").append(it.take(160)) }
+                    cause = cause.cause
+                    depth++
+                }
+            }
             if (slot == mainSlotIndex) {
                 stickyMainError = error
-                _state.value = PlaybackState.Error(error.message ?: "播放失败")
-                Log.w(TAG, "playerError key=$loadLabel code=${error.errorCodeName}: ${error.message}")
+                _state.value = PlaybackState.Error(playbackErrorMessage(error))
+                Log.w(TAG, "playerError key=$loadLabel code=$detail")
             } else {
-                Log.w(TAG, "preview playerError key=${slotKeys[slot]} code=${error.errorCodeName}: ${error.message}")
+                Log.w(TAG, "preview playerError key=${slotKeys[slot]} code=$detail")
                 // 通知界面：预览槽位出错（多为 URL 过期 / CDN 4xx）→ 清缓存重新解析后重载该槽位
                 if (slot == previewSlotIndex) _previewErrorTick.value = _previewErrorTick.value + 1
             }
@@ -645,14 +662,16 @@ class PlayerController(
         val source = if (cacheKey.isNotEmpty()) {
             buildMediaSource(streams, title, author, cacheKey)
         } else {
-            val sourceFactory = ProgressiveMediaSource.Factory(httpFactory())
-            val videoSource = sourceFactory.createMediaSource(mediaItem(streams.videoUrl, title, author))
-            streams.audioUrl?.takeIf { it.isNotEmpty() }?.let { audioUrl ->
+            val videoSource = progressiveSourceWithoutCache(streams.allVideoUrls, title, author)
+            val audioUrls = streams.allAudioUrls
+            if (audioUrls.isNotEmpty()) {
                 MergingMediaSource(
                     videoSource,
-                    sourceFactory.createMediaSource(mediaItem(audioUrl, title, author))
+                    progressiveSourceWithoutCache(audioUrls, title, author)
                 )
-            } ?: videoSource
+            } else {
+                videoSource
+            }
         }
         player.setMediaSource(source)
         if (startPositionMs > 0L) player.seekTo(startPositionMs)
@@ -898,34 +917,83 @@ class PlayerController(
         }
     }
 
+    /**
+     * 播放器专用 OkHttp 工厂：从共享客户端 newBuilder 派生（连接池 / Dispatcher 仍共享，
+     * API 预连接可被直接复用），但缩短连接超时——某个 CDN 节点不可达时 4s 内就切到备用地址，
+     * 而不是在 10s 连接超时上干等。
+     */
+    private val mediaCallFactory: okhttp3.Call.Factory by lazy {
+        (callFactory as? okhttp3.OkHttpClient)?.newBuilder()
+            ?.connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            ?.readTimeout(16, java.util.concurrent.TimeUnit.SECONDS)
+            ?.build() ?: callFactory
+    }
+
     private fun httpFactory(): OkHttpDataSource.Factory {
         // OkHttpDataSource 与 BiliApiClient 共用同一连接池：请求头（UA / Referer / Origin / Cookie）
         // 由客户端拦截器按域名注入，播放器侧无需再手动拼头。
-        return OkHttpDataSource.Factory(callFactory)
+        return OkHttpDataSource.Factory(mediaCallFactory)
     }
 
-    /** 走共享缓存的 MediaSource：缓存 key 由 URL 映射到稳定 key，忽略缓存异常避免影响播放。 */
+    /**
+     * 走共享缓存 + 多候选 CDN 故障切换的 MediaSource：缓存 key 由 URL 映射到稳定 key，
+     * 忽略缓存异常避免影响播放；上游 FailoverDataSource 在主地址 403 / 连接失败时自动换 backupUrl。
+     */
     private fun buildMediaSource(
         streams: PlayStreams,
         title: String,
         author: String,
         cacheKey: String
     ): MediaSource {
-        val cacheFactory = CacheDataSource.Factory()
-            .setCache(mediaCache)
-            .setUpstreamDataSourceFactory(httpFactory())
-            .setCacheKeyFactory { spec: DataSpec -> urlCacheKeys[spec.uri.toString()] ?: spec.uri.toString() }
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        val sourceFactory = ProgressiveMediaSource.Factory(cacheFactory)
-        registerCacheKeyUrl(streams.videoUrl, "$cacheKey-v")
-        val videoSource = sourceFactory.createMediaSource(mediaItem(streams.videoUrl, title, author))
-        val audioUrl = streams.audioUrl?.takeIf { it.isNotEmpty() }
-        return if (audioUrl != null) {
-            registerCacheKeyUrl(audioUrl, "$cacheKey-a")
-            MergingMediaSource(videoSource, sourceFactory.createMediaSource(mediaItem(audioUrl, title, author)))
+        val videoSource = cachedProgressiveSource(
+            urls = streams.allVideoUrls,
+            title = title,
+            author = author,
+            cacheKey = "$cacheKey-v"
+        )
+        val audioUrls = streams.allAudioUrls
+        return if (audioUrls.isNotEmpty()) {
+            MergingMediaSource(
+                videoSource,
+                cachedProgressiveSource(audioUrls, title, author, "$cacheKey-a")
+            )
         } else {
             videoSource
         }
+    }
+
+    private fun cachedProgressiveSource(
+        urls: List<String>,
+        title: String,
+        author: String,
+        cacheKey: String
+    ): MediaSource {
+        val uriList = urls.filter { it.isNotBlank() }.map(Uri::parse)
+        // 同一路流的全部候选地址都映射到同一个稳定缓存 key（缓存命中不受实际落到哪个 CDN 影响）
+        uriList.forEach { registerCacheKeyUrl(it.toString(), cacheKey) }
+        val upstreamFactory = FailoverDataSourceFactory(
+            uris = uriList,
+            upstreamFactory = httpFactory()
+        )
+        val cacheFactory = CacheDataSource.Factory()
+            .setCache(mediaCache)
+            .setUpstreamDataSourceFactory(upstreamFactory)
+            .setCacheKeyFactory { spec: DataSpec -> urlCacheKeys[spec.uri.toString()] ?: spec.uri.toString() }
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        return ProgressiveMediaSource.Factory(cacheFactory)
+            .createMediaSource(mediaItem(uriList.first().toString(), title, author))
+    }
+
+    private fun progressiveSourceWithoutCache(
+        urls: List<String>,
+        title: String,
+        author: String
+    ): MediaSource {
+        val uriList = urls.filter { it.isNotBlank() }.map(Uri::parse)
+        val factory = ProgressiveMediaSource.Factory(
+            FailoverDataSourceFactory(uriList, httpFactory())
+        )
+        return factory.createMediaSource(mediaItem(uriList.first().toString(), title, author))
     }
 
     private fun mediaItem(uri: String, title: String, author: String): MediaItem =
@@ -952,6 +1020,40 @@ class PlayerController(
         slotFirstFrame[mainSlotIndex] = false
         publishSlotFrames()
         player.playbackParameters = PlaybackParameters(speed)
+    }
+
+    /**
+     * 切页时角色互换不可用（目标预览尚未就绪 / 预览出错 / 回退主槽位重载）时，在解析新地址之前调用：
+     * 立刻暂停并停止旧主槽位（静音 + 清空 Surface 旧画面，SlotVideoStage 关闭 keepContentOnPlayerReset），
+     * 修复 v0.34.0 用户反馈的两个现象（v0.35.0）：
+     * - 「视频滑走了声音还没停」：新视频解析 / 重试的 1–3s 里旧主槽位仍在播旧音频；
+     * - 「上一个视频的画面残留」：主槽位 SurfaceView 仍保留旧画面，且宽高比与新页不同，
+     *   旧画面会从新页占位框的上下黑边露出来。
+     */
+    fun prepareMainForReload() {
+        runCatching {
+            val p = player
+            p.pause()
+            p.stop()
+        }
+        stickyMainError = null
+        _firstFrameRendered.value = false
+        slotFirstFrame[mainSlotIndex] = false
+        publishSlotFrames()
+        // 清掉旧进度，避免新视频尚未起播 / 起播失败时进度条还显示上一条的「旧位置 / 新时长」
+        _progress.value = PlaybackProgress()
+        Log.d(TAG, "mainReload stopOld key=$loadLabel")
+    }
+
+    /** 把播放器错误码翻译成用户可读的中文提示（详细 cause 只进日志）。 */
+    private fun playbackErrorMessage(error: PlaybackException): String = when (error.errorCode) {
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "网络连接失败，请重试"
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "片源地址失效，请重试"
+        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "片源不存在"
+        PlaybackException.ERROR_CODE_TIMEOUT -> "加载超时，请重试"
+        PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> "读取片源失败，请重试"
+        else -> "播放出错，请重试"
     }
 
     /**
@@ -1440,7 +1542,7 @@ class PlayerController(
         // 否则界面既没有失败提示也观察不到错误（v0.33.1 修复画面卡死无恢复）
         val sticky = stickyMainError
         if (sticky != null && player.playbackState == Player.STATE_IDLE) {
-            _state.value = PlaybackState.Error(sticky.message ?: "播放失败")
+            _state.value = PlaybackState.Error(playbackErrorMessage(sticky))
             return
         }
         val next: PlaybackState = when (player.playbackState) {

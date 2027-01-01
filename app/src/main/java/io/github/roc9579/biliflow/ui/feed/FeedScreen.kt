@@ -167,6 +167,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -609,6 +610,20 @@ fun FeedScreen(
         )
         if (playbackMemory.size > 24) {
             playbackMemory.keys.firstOrNull { it != videoId }?.let { playbackMemory.remove(it) }
+        }
+    }
+
+    /**
+     * 清掉某条视频的全部播放地址缓存（ViewModel 内存 / 磁盘、预取缓存、会话播放记忆里的 streams），
+     * 让下一次加载重新解析新鲜签名 URL（v0.35.0）。旧版错误重试只清了 VM / 预取缓存，
+     * 而主加载回退路径优先复用 playbackMemory.streams —— 重试拿到的仍是同一批失效 / 坏节点地址，
+     * 5 次退避全部失败后停在「Source error」。
+     */
+    fun forgetPlayUrls(video: VideoItem) {
+        vm.invalidatePlayUrl(video)
+        prefetchCache = prefetchCache - video.id
+        playbackMemory[video.id]?.let { mem ->
+            if (mem.streams != null) playbackMemory[video.id] = mem.copy(streams = null)
         }
     }
 
@@ -1400,6 +1415,8 @@ fun FeedScreen(
     var rootRect by remember { mutableStateOf(Rect.Zero) }
     var qualityAnchor by remember { mutableStateOf(Rect.Zero) }
     var speedAnchor by remember { mutableStateOf(Rect.Zero) }
+    /** 音频行（BGM / 原声）在根坐标系中的位置：静音玻璃按钮据此与音频行横向对齐 */
+    var audioRowAnchor by remember { mutableStateOf(Rect.Zero) }
     // 弹幕：只读公开列表 + 本地开关（偏好持久化）
     var danmakuEnabled by remember { mutableStateOf(settings.danmakuEnabled) }
     var danmakuItems by remember { mutableStateOf(emptyList<DanmakuItem>()) }
@@ -1503,8 +1520,7 @@ fun FeedScreen(
                 playbackRetryCount = attempt + 1
                 Log.w(TAG_PERF, "autoRetry attempt=${attempt + 1} video=${video.id} cause=${s.message}")
                 kotlinx.coroutines.delay(350L + attempt * 600L)
-                vm.invalidatePlayUrl(video)
-                prefetchCache = prefetchCache - video.id
+                forgetPlayUrls(video)
                 loadedPlaybackKey = ""
                 controller.invalidateFirstFrame()
                 playbackRetryNonce++
@@ -1527,8 +1543,7 @@ fun FeedScreen(
                     if (s is PlaybackState.Error) {
                         Log.w(TAG_PERF, "networkRestored retry video=${video.id}")
                         playbackRetryCount = 0
-                        vm.invalidatePlayUrl(video)
-                        prefetchCache = prefetchCache - video.id
+                        forgetPlayUrls(video)
                         loadedPlaybackKey = ""
                         controller.invalidateFirstFrame()
                         playbackRetryNonce++
@@ -1539,19 +1554,29 @@ fun FeedScreen(
         val registered = runCatching { cm?.registerDefaultNetworkCallback(callback) }.isSuccess
         onDispose { if (registered) runCatching { cm?.unregisterNetworkCallback(callback) } }
     }
-    LaunchedEffect(rawPlaybackState, autoPlayNext, currentPage, feedItems.size, pipMode, pageParts.size, partCid) {
-        if (rawPlaybackState is PlaybackState.Ended && autoPlayNext && !pipMode) {
-            // 分 P 优先：同一 BV 播完当前 P 后自动切下一 P，而不是滑到下一条视频
-            val partIndex = if (partCid > 0L) pageParts.indexOfFirst { it.cid == partCid } else 0
-            if (pageParts.size > 1 && partIndex in 0 until pageParts.size - 1) {
-                val next = pageParts[partIndex + 1]
-                partCid = next.cid
-                notice = "自动播放 P${next.page} · ${next.part}"
-                return@LaunchedEffect
+    // 自动连播（v0.35.0 修复「卡在半页」）：只订阅控制器状态流，由这一支常驻协程直接驱动滚动。
+    // 旧实现把 currentPage / feedItems.size / partCid 放进 LaunchedEffect 的 key：自动连播动画跨过半页时
+    // currentPage 先变化 → effect 被重启、正在跑的 animateScrollToPage 被取消，Pager 永久停在半页
+    // （现象：上一页文案控件卡在屏幕顶部 + 新页视频在下方、进度显示旧位置 / 00:00）。
+    // 现在运行期读取的都是 State 当前值（delegated state 在协程里读取即最新值），滚动动画不会再被重启打断。
+    LaunchedEffect(pagerState, pipMode) {
+        // 直接收集 StateFlow：snapshotFlow 只跟踪 Compose State，读 StateFlow.value 不会产生后续发射
+        controller.state.collect { state ->
+                if (state !is PlaybackState.Ended || pipMode || !autoPlayNext) return@collect
+                // 分 P 优先：同一 BV 播完当前 P 后自动切下一 P，而不是滑到下一条视频
+                val page = pagerState.settledPage
+                val parts = pageParts
+                val currentPart = partCid
+                val partIndex = if (currentPart > 0L) parts.indexOfFirst { it.cid == currentPart } else 0
+                if (parts.size > 1 && partIndex in 0 until parts.size - 1) {
+                    val next = parts[partIndex + 1]
+                    partCid = next.cid
+                    notice = "自动播放 P${next.page} · ${next.part}"
+                    return@collect
+                }
+                if (page + 1 >= feedItems.size && !isLoading) loadPage(loadedPage + 1, reset = false)
+                if (page + 1 < feedItems.size) pagerState.animateScrollToPage(page + 1)
             }
-            if (currentPage + 1 >= feedItems.size && !isLoading) loadPage(loadedPage + 1, reset = false)
-            if (currentPage + 1 < feedItems.size) pagerState.animateScrollToPage(currentPage + 1)
-        }
     }
 
     // 推荐流 / 关注流等条目的 stat 不含 reply，用 view 统计接口与评论接口给出的总数回填计数
@@ -1663,6 +1688,10 @@ fun FeedScreen(
             playbackVideoId = base.id
             return@LaunchedEffect
         }
+        // v0.35.0：新页加载流程一开始就暂停旧主槽位（不等解析完地址 / 等预览首帧），
+        // 避免「视频滑走了旧声音还在响」——随后角色互换成功会直接播放新主槽位，
+        // 回退重载路径则由 prepareMainForReload() 停止并清空旧画面
+        controller.pauseMainForSwitch(keepVideoId = base.id)
         // ===== 角色互换（v0.27.0 抖音级零重载接管）=====
         // 待播视频已经由预览槽位承载（切源首次进入 / 回访卡片 / 向前翻到下一张卡片）时：
         // 等它出首帧后直接把预览播放器升级为主播放器——同一路 ExoPlayer 与已渲染首帧的 TextureView
@@ -1718,6 +1747,9 @@ fun FeedScreen(
                 if (loadedPlaybackKey == playbackKey) return@LaunchedEffect
             }
         }
+        // 回退主槽位重载（目标未就绪 / 预览出错 / 重试）：先停掉旧主槽位并清空旧画面，
+        // 避免新地址解析期间的旧音频继续播放、旧视频画面从新页画幅外露出
+        controller.prepareMainForReload()
         // 先撤下首帧标记再改 playbackVideoId：避免「新视频 id + 旧 firstFrameReady=true」的瞬时组合提前撤掉占位
         controller.invalidateFirstFrame()
         loadedPlaybackKey = playbackKey
@@ -1736,9 +1768,19 @@ fun FeedScreen(
             withTimeoutOrNull(1_200L) { controller.previewFirstFrameRendered.first { it } }
         }
         // 本次会话内看过的视频：直接复用上次的播放地址 / 画质与精确进度（预览接管时不走记忆分支）
-        val memory = if (partCid == 0L && !fromPreview) playbackMemory[video.id] else null
+        val memory = if (partCid == 0L && !fromPreview) {
+            playbackMemory[video.id]?.let { mem ->
+                // 会话记忆里的签名地址过期：丢弃 streams 走重新解析（保留进度 / 画质记忆）
+                if (mem.streams?.isExpired() == true) {
+                    playbackMemory[video.id] = mem.copy(streams = null)
+                    null
+                } else {
+                    mem
+                }
+            }
+        } else null
         val remembered = memory?.streams
-        if (remembered != null) {
+        if (remembered != null && memory != null) {
             qualityOptions = remembered.qualities
             currentQn = memory.currentQn.takeIf { it > 0 } ?: remembered.currentQn
             qualityQn = memory.qualityQn
@@ -1781,15 +1823,14 @@ fun FeedScreen(
                         .takeIf { it > 5_000L && (base.durationSec <= 0 || it < base.durationSec * 900L) }
                         ?: 0L
                 },
-                remembered = prefetchCache[video.id],
+                remembered = prefetchCache[video.id]?.takeIf { !it.isExpired() },
                 title = video.title,
                 author = "@${video.author}",
                 cacheKeyPrefix = "${base.bvid}_${video.cid}"
             )
             if (result == null && attempt == 0) {
-                prefetchCache = prefetchCache - video.id
-                // 磁盘缓存的 playUrl 也可能已过期：整组失效，重试重新解析
-                vm.invalidatePlayUrl(video)
+                // 缓存 / 记忆里的地址都不可用（过期 / 解析失败）：整组失效，重试重新解析
+                forgetPlayUrls(video)
                 kotlinx.coroutines.delay(1_200L)
             }
         }
@@ -1812,6 +1853,8 @@ fun FeedScreen(
             }
         } else {
             notice = "无法获取该视频的播放地址"
+            // 走控制器错误态：界面显示可点击重试的失败提示，并触发上面的自动重试（最多 5 次退避）
+            controller.reportLoadError("无法获取该视频的播放地址")
         }
         // 切回卡片时若离开前是暂停态：加载接管后立即保持暂停
         if (pauseAfterCardRestore) {
@@ -1843,8 +1886,7 @@ fun FeedScreen(
         // 预览槽位是出错态（URL 过期 / CDN 4xx）：清缓存重新解析（最多 2 次，防止死循环刷请求）
         if (controller.previewVideoId == pv.id && controller.previewHasError() && previewRetryCount < 2) {
             previewRetryCount++
-            vm.invalidatePlayUrl(pv)
-            prefetchCache = prefetchCache - pv.id
+            forgetPlayUrls(pv)
         }
         val streams = prefetchCache[pv.id] ?: try {
             vm.playUrl(pv, 0L, settings.defaultQuality)
@@ -3376,7 +3418,16 @@ fun FeedScreen(
                             )
                         }
                         Spacer(Modifier.height(h * 0.005f))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                // 只在翻页停稳时记录：滚动中 root 坐标含 Pager 位移，写进来会让静音按钮双重偏移
+                                if (isCurrentPage && !isPagerDragging) {
+                                    val r = coords.boundsInRoot()
+                                    if (audioRowAnchor != r) audioRowAnchor = r
+                                }
+                            },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Icon(
                                 imageVector = Icons.Filled.MusicNote,
                                 contentDescription = null,
@@ -3393,27 +3444,6 @@ fun FeedScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            // 默认静音态：音频右侧显示静音图标，点击解除静音后图标消失；音量键同样可解除
-                            if (muted) {
-                                Spacer(Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(24.dp)
-                                        .clip(CircleShape)
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null
-                                        ) { controller.setMuted(false) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = AppIcons.SpeakerMuted,
-                                        contentDescription = "取消静音",
-                                        tint = BiliFlowTokens.BiliPink,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
                         }
                         // 手势提示文案已移除，留白由下方胶囊行与进度条上移补齐
                         Spacer(Modifier.height(h * 0.008f))
@@ -3565,6 +3595,39 @@ fun FeedScreen(
                         .padding(bottom = h * 0.030f)
                 )
 
+                // 默认静音按钮（v0.35.0）：磨砂玻璃圆形按钮，固定在右侧——横向与音频行同高、
+                // 右缘与进度条末端对齐；zIndex 置于右侧栏之上并用不透明玻璃盖住重叠区域
+                // （避免与下方按钮 / 文案错层重叠看不清），点击解除静音后按钮消失。
+                if (isCurrentPage && muted && !fineActive && !showSpeedMenu &&
+                    audioRowAnchor != Rect.Zero && rootRect != Rect.Zero
+                ) {
+                    val muteSize = (w * 0.118f).coerceIn(44.dp, 56.dp)
+                    val muteCenterY = with(density) {
+                        (audioRowAnchor.center.y - rootRect.top).toDp()
+                    }
+                    LiquidGlassSurface(
+                        shape = CircleShape,
+                        opaque = true,
+                        onClick = { controller.setMuted(false) },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .zIndex(2.6f)
+                            .graphicsLayer { alpha = 1f - sheetFractionState.value }
+                            .padding(
+                                top = (muteCenterY - muteSize / 2).coerceAtLeast(0.dp),
+                                end = sidePadding
+                            )
+                            .size(muteSize)
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.SpeakerMuted,
+                            contentDescription = "取消静音",
+                            tint = BiliFlowTokens.BiliPink,
+                            modifier = Modifier.size(muteSize * 0.46f)
+                        )
+                    }
+                }
+
                 // 长按帧级精细调节激活后：全屏透明层接管左右滑动调帧与点空白退出；
                 // 松手后仍保留该层，直到点按空白区域才收起帧队列并恢复原播放状态
                 if (isVisualPage && fineActive) {
@@ -3591,8 +3654,9 @@ fun FeedScreen(
                                         if (dragging) {
                                             val dx = x - lastX
                                             if (dx != 0f) {
+                                                // 手感与帧队列一致：向左滑前进、向右滑回退
                                                 dragFineSeek(
-                                                    (fineFraction + dx / widthPx * FINE_SEEK_SCALE)
+                                                    (fineFraction - dx / widthPx * FINE_SEEK_SCALE)
                                                         .coerceIn(0f, 1f)
                                                 )
                                             }
@@ -4181,7 +4245,9 @@ fun FeedScreen(
                 onSettingsChanged = {
                     autoPlayNext = settings.autoPlayNext
                     danmakuEnabled = settings.danmakuEnabled
-                }
+                },
+                // 设置里切换「默认静音」立即生效（开启即静音、关闭即出声）；下次启动按该偏好初始化
+                onDefaultMutedChanged = { controller.setMuted(it) }
             )
         }
 
@@ -4462,8 +4528,8 @@ private fun formatSpeed(speed: Float): String =
 /** 长按精细调节灵敏度：横向滑过整屏宽度对应总时长的 8%（每像素约亚帧级）。 */
 private const val FINE_SEEK_SCALE = 0.08f
 
-/** 抖音式倍速档位。 */
-private val SpeedOptions = listOf(0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
+/** 抖音式倍速档位（v0.35.0 补齐 0.5x 与 4x 两端）。 */
+internal val SpeedOptions = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f, 4f)
 
 internal fun formatCount(count: Int): String = when {
     count >= 10000 -> "%.1f万".format(count / 10000.0)

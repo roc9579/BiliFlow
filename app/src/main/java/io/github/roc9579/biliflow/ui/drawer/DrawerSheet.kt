@@ -102,7 +102,8 @@ fun DrawerSheet(
     onDismiss: () -> Unit,
     onOpenAccount: () -> Unit,
     onSelectCustomFeed: (CustomFeedSpec) -> Unit,
-    onSettingsChanged: () -> Unit
+    onSettingsChanged: () -> Unit,
+    onDefaultMutedChanged: (Boolean) -> Unit = {}
 ) {
     var page by remember { mutableStateOf(DrawerPage.Menu) }
     // 抽屉开合进度：0 收起、1 完全展开；驱动左侧面板滑入与遮罩淡入
@@ -275,7 +276,8 @@ fun DrawerSheet(
                             SettingsPage(
                                 settings = settings,
                                 onBack = { page = DrawerPage.Menu },
-                                onChanged = onSettingsChanged
+                                onChanged = onSettingsChanged,
+                                onDefaultMutedChanged = onDefaultMutedChanged
                             )
                         }
                         DrawerPage.About -> Box(modifier = Modifier.fillMaxSize()) {
@@ -459,7 +461,8 @@ private fun SubPageHeader(title: String, onBack: () -> Unit) {
 private fun SettingsPage(
     settings: SettingsStore,
     onBack: () -> Unit,
-    onChanged: () -> Unit
+    onChanged: () -> Unit,
+    onDefaultMutedChanged: (Boolean) -> Unit = {}
 ) {
     // 订阅设置变更版本号：普通 SharedPreferences 属性变化无法被 Compose 观察，
     // 读取 revision 后每次写入偏好都会触发本页重组，Switch / Slider 即时刷新
@@ -468,6 +471,16 @@ private fun SettingsPage(
     Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
         SubPageHeader("设置", onBack)
 
+        SettingSwitchRow(
+            title = "默认静音",
+            subtitle = "进入应用后默认静音播放；点击音频栏右侧静音按钮或按音量键解除",
+            checked = settings.defaultMuted
+        ) {
+            settings.defaultMuted = it
+            onDefaultMutedChanged(it)
+            onChanged()
+        }
+        Spacer(Modifier.height(10.dp))
         SettingSwitchRow(
             title = "自动连播",
             subtitle = "当前视频播完后自动切到下一条 / 下一 P",

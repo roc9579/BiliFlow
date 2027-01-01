@@ -211,25 +211,30 @@ class BiliFeedRepository(
         // 取该 qn 下最兼容的一条流（优先 AVC / 低带宽），同时带出它的显示宽高：
         // 上层在 setMediaSource 之前即可按真实比例排版，切页瞬间不会因尺寸未知回退 16:9
         val best = videos?.objectForQuality(targetQn)
-        val videoUrl = best?.streamUrl()
-        if (!videoUrl.isNullOrEmpty()) {
+        // 候选地址：baseUrl + backupUrl 全部保留并按可靠性排序（非 mcdn 在前），播放器侧自动故障切换
+        val videoUrls = best?.streamUrls().orEmpty()
+        val audioUrls = dash?.optJSONArray("audio")?.lowestBandwidthUrls().orEmpty()
+        if (videoUrls.isNotEmpty()) {
             return PlayStreams(
-                videoUrl = videoUrl,
-                audioUrl = dash?.optJSONArray("audio")?.lowestBandwidthUrl(),
+                videoUrl = videoUrls.first(),
+                audioUrl = audioUrls.firstOrNull(),
                 currentQn = targetQn,
                 qualities = options,
-                videoWidth = best.optInt("width"),
-                videoHeight = best.optInt("height")
+                videoWidth = best?.optInt("width") ?: 0,
+                videoHeight = best?.optInt("height") ?: 0,
+                videoUrls = videoUrls,
+                audioUrls = audioUrls
             )
         }
-        // 部分低清资源仍返回 durl 单文件（自带音频）
+        // 部分低清资源仍返回 durl 单文件（自带音频）；同样带上 backup_url 候选
         val durl = data.optJSONArray("durl")
-        val url = durl?.optJSONObject(0)?.optString("url").orEmpty()
-        return url.takeIf { it.isNotEmpty() }?.let {
+        val durlUrls = durl?.optJSONObject(0)?.streamUrls().orEmpty()
+        return durlUrls.firstOrNull()?.let {
             PlayStreams(
-                videoUrl = it.https(),
+                videoUrl = it,
                 currentQn = data.optInt("quality", targetQn),
-                qualities = options
+                qualities = options,
+                videoUrls = durlUrls
             )
         }
     }
@@ -1134,14 +1139,31 @@ class BiliFeedRepository(
         )
     }
 
-    private fun JSONObject.streamUrl(): String? {
-        val url = optString("baseUrl").orEmpty().ifEmpty {
-            optJSONArray("backupUrl")?.optString(0).orEmpty()
+    /**
+     * 一条流（dash.video / dash.audio / durl 条目）的全部候选 CDN 地址：
+     * baseUrl + backupUrl（durl 为 url + backup_url），去重后按可靠性稳定排序——
+     * mcdn 节点（*mcdn.bilivideo.cn，P2P 类边缘，真机实测会 ECONNREFUSED / 403）排在最后。
+     */
+    private fun JSONObject.streamUrls(): List<String> {
+        val urls = LinkedHashSet<String>()
+        optString("baseUrl").takeIf { it.isNotEmpty() }?.let { urls += it.https() }
+        optJSONArray("backupUrl")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i).takeIf { it.isNotEmpty() }?.let { urls += it.https() }
+            }
         }
-        return url.takeIf { it.isNotEmpty() }?.https()
+        if (urls.isEmpty()) {
+            optString("url").takeIf { it.isNotEmpty() }?.let { urls += it.https() }
+            optJSONArray("backup_url")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).takeIf { it.isNotEmpty() }?.let { urls += it.https() }
+                }
+            }
+        }
+        return orderCdnCandidates(urls)
     }
 
-    private fun JSONArray.lowestBandwidthUrl(): String? {
+    private fun JSONArray.lowestBandwidthUrls(): List<String> {
         var best: JSONObject? = null
         var bestBandwidth = Long.MAX_VALUE
         for (i in 0 until length()) {
@@ -1152,10 +1174,7 @@ class BiliFeedRepository(
                 best = item
             }
         }
-        val url = best?.optString("baseUrl").orEmpty().ifEmpty {
-            best?.optJSONArray("backupUrl")?.optString(0).orEmpty()
-        }
-        return url.takeIf { it.isNotEmpty() }?.https()
+        return best?.streamUrls().orEmpty()
     }
 
     private fun String.https(): String = when {
@@ -1164,6 +1183,18 @@ class BiliFeedRepository(
         else -> this
     }
 }
+
+/**
+ * 候选 CDN 排序（v0.35.0）：把真机实测会 ECONNREFUSED / 403 的边缘节点排到后面——
+ * - mcdn 节点（`*mcdn.bilivideo.cn`，P2P 类边缘）
+ * - mountaintoys 边缘节点（`*.edge.mountaintoys.cn`，v0.35.0 OP8 实测首选返回 403）
+ * 其余保持官方原始顺序（sortedBy 稳定排序，组内顺序不变）。
+ */
+internal fun orderCdnCandidates(urls: Collection<String>): List<String> =
+    urls.filter { it.isNotBlank() }.distinct().sortedBy { url ->
+        val host = runCatching { java.net.URI(url).host }.getOrNull()?.lowercase().orEmpty()
+        if (host.contains("mcdn") || host.contains("mountaintoys")) 1 else 0
+    }
 
 /**
  * 从官方 BGM 标签名中提取曲名：官方常见格式为「发现《曲名》」，

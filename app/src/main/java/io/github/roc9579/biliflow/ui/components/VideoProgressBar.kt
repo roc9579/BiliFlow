@@ -326,7 +326,8 @@ fun VideoProgressBar(
                                             latestOnScrubbingChange(true)
                                         }
                                         if (mode == 2) {
-                                            val frac = (fineAnchor + (lastX - downX) / widthPx * FineSeekScale)
+                                            // 与帧队列的胶片手感一致：向左滑前进、向右滑回退（手指拖动方向=胶片移动方向）
+                                            val frac = (fineAnchor - (lastX - downX) / widthPx * FineSeekScale)
                                                 .coerceIn(0f, 1f)
                                             latestOnFineDrag(frac)
                                             change.consume()
@@ -346,7 +347,7 @@ fun VideoProgressBar(
                                                 }
                                                 2 -> {
                                                     // 松手：落到当前帧但保持精细模式（帧队列保留，等待后续左右滑动 / 点空白退出）
-                                                    val frac = (fineAnchor + (lastX - downX) / widthPx * FineSeekScale)
+                                                    val frac = (fineAnchor - (lastX - downX) / widthPx * FineSeekScale)
                                                         .coerceIn(0f, 1f)
                                                     latestOnFineRelease(frac)
                                                 }

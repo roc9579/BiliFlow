@@ -1,0 +1,35 @@
+# v0.35.0 真机故障切换日志证据（OnePlus 8 / Android 13 / versionCode 58）
+# 说明：以下为 adb logcat -s BiliFlowPlayback 在 22:28–22:35 的设备原始输出摘录（均已脱敏为原始格式）。
+
+## 1) 16 次连续上滑（22:28:45–22:28:53）：首选节点 403 / 被取消 → 自动切备用节点，playerError = 0
+01-01 22:28:45.454 W/BiliFlowPlayback: failover open #1/3 host=b-baaaa04ep19j8du027rrs2cbv8e.edge.mountaintoys.cn failed: java.io.InterruptedIOException
+01-01 22:28:45.559 I/BiliFlowPlayback: failover open ok #2/3 host=upos-sz-mirrorbd.bilivideo.com
+01-01 22:28:45.682 I/BiliFlowPlayback: failover open ok #2/3 host=upos-sz-mirrorcoso1.bilivideo.com
+01-01 22:28:46.034 W/BiliFlowPlayback: failover open #1/3 host=b-baaaa04ep19j8du027rrs2cbv8e.edge.mountaintoys.cn failed: Response code: 403
+01-01 22:28:46.150 I/BiliFlowPlayback: failover open ok #2/3 host=upos-sz-mirrorbd.bilivideo.com
+01-01 22:28:51.484 W/BiliFlowPlayback: failover open #1/3 host=b-baaa9fsb4660c3c4bi3ygwqsbhi4b.edge.mountaintoys.cn failed: Response code: 403
+01-01 22:28:52.115 W/BiliFlowPlayback: failover open #2/3 host=b-baaaa82e013k8du027r6r2cxv8e.edge.mountaintoys.cn failed: Response code: 403
+01-01 22:28:52.470 I/BiliFlowPlayback: failover open ok #3/3 host=xy118x213x140x137xy.mcdn.bilivideo.cn
+01-01 22:28:52.552 W/BiliFlowPlayback: failover open #2/3 host=coyy36c.edge.mountaintoys.cn failed: Response code: 403
+01-01 22:28:52.662 I/BiliFlowPlayback: failover open ok #3/3 host=upos-sz-mirrorcoso1.bilivideo.com
+# 本次 16 次上滑：BiliFlowPlayback playerError 计数 = 0
+# 注：本轮之后把 mountaintoys 也加入不可靠节点排序（排到最后），避免首选再命中 403。
+
+## 2) 18 次快速上滑（22:35:00–22:35:08）：读取中途断流也自动切换，playerError = 0
+01-01 22:35:01.125 I/BiliFlowPlayback: failover open ok #2/3 host=upos-sz-mirrorcos.bilivideo.com
+01-01 22:35:01.599 I/BiliFlowPlayback: failover open ok #2/3 host=upos-sz-mirrorhw.bilivideo.com
+01-01 22:35:02.178 W/BiliFlowPlayback: failover switch #2/3 host=upos-sz-estgoss.bilivideo.com failed: java.io.InterruptedIOException
+01-01 22:35:02.414 I/BiliFlowPlayback: failover switch ok #3/3 host=upos-sz-mirrorcos.bilivideo.com pos=24154
+01-01 22:35:03.272 I/BiliFlowPlayback: failover switch ok #3/3 host=upos-sz-estgoss.bilivideo.com pos=89647
+01-01 22:35:04.860 D/BiliFlowPlayback: mainReload stopOld key=BV138SszYEWg_44722620942_64
+01-01 22:35:04.988 D/BiliFlowPlayback: firstFrame key=BV15M28zGEpU_44964512529_64 costMs=128 tier=MID
+01-01 22:35:05.112 I/BiliFlowPlayback: failover switch ok #3/3 host=upos-sz-estgoss.bilivideo.com pos=61015
+01-01 22:35:07.610 I/BiliFlowPlayback: failover switch ok #3/3 host=upos-sz-estgoss.bilivideo.com pos=940552
+# 本次 18 次上滑：playerError 计数 = 0；回退主槽位重载路径出现 mainReload stopOld（旧主槽位立即停播清画面）
+
+## 3) 断网连续快滑（22:35:51–22:35:56）：无网络时回退重载
+01-01 22:35:52.873 D/BiliFlowPlayback: mainReload stopOld key=BV1tmUpzJE7M_44614420072_64
+01-01 22:35:52.875 W/BiliFlowPlayback: playUrl resolve failed key=BV1m8mQz8Ees_44519589187_0: Unable to resolve host "api.bilibili.com": No address associated with hostname
+01-01 22:35:54.148 W/BiliFlowPlayback: autoRetry attempt=1 video=BV176Sxz1Ebv cause=无法获取该视频的播放地址
+01-01 22:35:54.513 D/BiliFlowPlayback: mainReload stopOld key=BV1tmUpzJE7M_44614420072_64
+# 画面显示新页占位 + 「播放失败：无法获取该视频的播放地址（点击重试）」，无旧视频画面 / 旧音频残留（截图 11）
