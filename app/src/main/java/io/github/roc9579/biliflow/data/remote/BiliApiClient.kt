@@ -20,6 +20,9 @@ class BiliApiException(val code: Int, message: String) : Exception(message)
  */
 class BiliApiClient(private val credentials: CredentialStore) {
 
+    /** 共享 OkHttp 客户端：API 请求与播放器 CDN 数据源共用连接池（预连接可被播放器直接复用）。 */
+    val http: OkHttpClient get() = client
+
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -39,6 +42,32 @@ class BiliApiClient(private val credentials: CredentialStore) {
             chain.proceed(builder.build())
         }
         .build()
+
+    /**
+     * CDN 预连接（M-2）：对播放地址提前完成 DNS + TCP + TLS 建连并放回连接池，
+     * 播放器首次请求数据时直接复用，省去 ~100–300ms 建连开销。
+     * 用 Range bytes=0-0 只取 1 字节；服务器不支持 Range（回 200 全量）时立即取消，不下载正文。
+     * 必须在 IO 线程调用；任何失败静默忽略——预连接只是优化，绝不影响播放正确性。
+     */
+    fun preconnect(url: String) {
+        runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("Range", "bytes=0-0")
+                .build()
+            val call = client.newCall(request)
+            val response = call.execute()
+            response.use { resp ->
+                if (resp.code == 206) {
+                    // 服务器支持 Range：正文只有 1 字节，读完即回连接池
+                    resp.body?.bytes()
+                } else {
+                    // 不支持 Range：正文是全量视频，直接取消（连接不进池，但不浪费带宽）
+                    call.cancel()
+                }
+            }
+        }
+    }
 
     /** 普通 GET：参数交给 OkHttp 编码，并检查业务 code。 */
     suspend fun get(

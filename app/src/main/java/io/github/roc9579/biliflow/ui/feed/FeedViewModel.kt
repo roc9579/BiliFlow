@@ -11,8 +11,10 @@ import io.github.roc9579.biliflow.data.FeedRepository
 import io.github.roc9579.biliflow.data.SettingsStore
 import io.github.roc9579.biliflow.data.model.PlayStreams
 import io.github.roc9579.biliflow.data.model.VideoItem
+import io.github.roc9579.biliflow.data.remote.BiliApiClient
 import io.github.roc9579.biliflow.player.PlaybackState
 import io.github.roc9579.biliflow.player.PlayerController
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -64,6 +66,7 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
     val controller: PlayerController by inject()
     val repository: FeedRepository by inject()
     val settings: SettingsStore by inject()
+    val apiClient: BiliApiClient by inject()
 
     /** 当前主播放器：双槽位角色互换模型下始终读到「此刻承担主播放」的那一路（实例随互换变化，永不重建）。 */
     val player: ExoPlayer get() = controller.player
@@ -79,6 +82,57 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
 
     /** 步骤3：playurl 缓存，回滑同一视频不得再次请求。 */
     private val urlCache = LinkedHashMap<String, PlayStreams>()
+
+    /**
+     * playUrl 跨会话磁盘缓存（M-2）：冷启动二次进入直接跳过 playUrl 网络解析。
+     * 官方签名 URL 有时效，TTL 取保守的 45 分钟；起播失败时按 bvid 前缀整组失效。
+     * 存独立 prefs 文件（playurl_cache），与 SettingsStore 的用户偏好分离，可整体清除。
+     */
+    private val diskCachePrefs by lazy {
+        getApplication<Application>().getSharedPreferences("playurl_cache", android.content.Context.MODE_PRIVATE)
+    }
+
+    /** 磁盘缓存条目 TTL：官方 CDN 签名 URL 实际有效期数小时，取 45 分钟保守值保证不播过期地址。 */
+    private val diskCacheTtlMs = 45L * 60 * 1000
+
+    private fun diskCacheGet(key: String): PlayStreams? {
+        val raw = diskCachePrefs.getString(key, null) ?: return null
+        val timestamp = diskCachePrefs.getLong("$key.t", 0L)
+        if (timestamp <= 0L || System.currentTimeMillis() - timestamp > diskCacheTtlMs) {
+            diskCachePrefs.edit().remove(key).remove("$key.t").apply()
+            return null
+        }
+        return PlayStreams.fromJson(raw)
+    }
+
+    private fun diskCachePut(key: String, streams: PlayStreams) {
+        runCatching {
+            diskCachePrefs.edit()
+                .putString(key, streams.toJson())
+                .putLong("$key.t", System.currentTimeMillis())
+                .apply()
+            // 上限 32 条：超出时按插入顺序清理最旧的（prefs 无序，简单粗暴整体重建）
+            val all = diskCachePrefs.all.keys.filterNot { it.endsWith(".t") }
+            if (all.size > 32) {
+                val sorted = all
+                    .map { it to (diskCachePrefs.getLong("$it.t", 0L)) }
+                    .sortedBy { it.second }
+                sorted.take(all.size - 32).forEach { (k, _) ->
+                    diskCachePrefs.edit().remove(k).remove("$k.t").apply()
+                }
+            }
+        }
+    }
+
+    /** 起播失败恢复操作：按 bvid 前缀清掉内存与磁盘缓存，重试时重新解析。 */
+    fun invalidatePlayUrl(video: VideoItem) {
+        val prefix = "${video.bvid}_"
+        synchronized(urlCache) { urlCache.keys.removeAll { it.startsWith(prefix) } }
+        runCatching {
+            diskCachePrefs.all.keys.filter { it.startsWith(prefix) }
+                .forEach { diskCachePrefs.edit().remove(it).apply() }
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -110,8 +164,10 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
     }
 
     /**
-     * 步骤3 + 步骤6：取播放地址，命中缓存直接返回不请求网络；未命中才走官方 resolvePlayback。
+     * 步骤3 + 步骤6：取播放地址，命中内存 / 磁盘缓存直接返回不请求网络；未命中才走官方 resolvePlayback。
      * 预取下一页与正式切页共用同一份缓存，避免重复请求。
+     * 解析成功后立即对视频 / 音频 CDN 做 Range 预连接（M-2）：连接进共享 OkHttp 连接池，
+     * 播放器首次请求数据直接复用，省去 DNS+TCP+TLS 建连。
      */
     suspend fun playUrl(video: VideoItem, partCid: Long, qn: Int): PlayStreams? {
         val key = cacheKey(video, partCid, qn)
@@ -119,6 +175,12 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
         if (hit != null) {
             Log.d(TAG, "playUrl HIT key=$key player=${System.identityHashCode(player)}")
             return hit
+        }
+        diskCacheGet(key)?.let { fromDisk ->
+            synchronized(urlCache) { urlCache[key] = fromDisk }
+            Log.d(TAG, "playUrl DISK HIT key=$key player=${System.identityHashCode(player)}")
+            preconnectCdn(fromDisk)
+            return fromDisk
         }
         val target = if (partCid > 0L) video.copy(cid = partCid) else video
         val resolved = try {
@@ -130,9 +192,23 @@ class FeedViewModel(application: Application) : AndroidViewModel(application), K
             Log.w(TAG, "playUrl resolve failed key=$key: ${e.message}")
             null
         }
-        if (resolved != null) putPlayUrl(key, resolved)
+        if (resolved != null) {
+            putPlayUrl(key, resolved)
+            diskCachePut(key, resolved)
+            preconnectCdn(resolved)
+        }
         Log.d(TAG, "playUrl MISS key=$key hit=${resolved != null} player=${System.identityHashCode(player)}")
         return resolved
+    }
+
+    /** 解析成功后后台预连接 CDN（异步、限时、静默失败）：连接进入共享 OkHttp 连接池供播放器复用。 */
+    private fun preconnectCdn(streams: PlayStreams) {
+        viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                apiClient.preconnect(streams.videoUrl)
+                streams.audioUrl?.takeIf { it.isNotEmpty() }?.let { apiClient.preconnect(it) }
+            }
+        }
     }
 
     /** 步骤6：预取下一页 playUrl 进 ViewModel 缓存，滑到时直接命中。 */

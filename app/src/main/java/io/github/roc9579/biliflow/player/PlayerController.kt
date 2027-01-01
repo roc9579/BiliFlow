@@ -17,10 +17,10 @@ import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.ScrubbingModeParameters
@@ -29,7 +29,6 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import io.github.roc9579.biliflow.data.SettingsStore
 import io.github.roc9579.biliflow.data.model.PlayStreams
-import io.github.roc9579.biliflow.data.remote.BiliEndpoints
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -173,7 +172,11 @@ private class SlotLoadControl(tuning: PlaybackTuning) : LoadControl {
 class PlayerController(
     context: Context,
     settings: SettingsStore? = null,
-    private val cookieProvider: () -> String = { "" }
+    /**
+     * 播放器 CDN 数据源用的 OkHttp Call.Factory（M-2）：与 API 客户端共享连接池，
+     * playUrl 解析后的 CDN 预连接（DNS+TCP+TLS）可直接被播放器首次请求复用，省去建连开销。
+     */
+    private val callFactory: okhttp3.Call.Factory
 ) {
     private val appContext = context.applicationContext
 
@@ -852,16 +855,10 @@ class PlayerController(
         }
     }
 
-    private fun httpFactory(): DefaultHttpDataSource.Factory {
-        val headers = buildMap {
-            put("Referer", BiliEndpoints.REFERER)
-            put("Origin", BiliEndpoints.ORIGIN)
-            val cookie = cookieProvider()
-            if (cookie.isNotEmpty()) put("Cookie", cookie)
-        }
-        return DefaultHttpDataSource.Factory()
-            .setUserAgent(BiliEndpoints.UA)
-            .setDefaultRequestProperties(headers)
+    private fun httpFactory(): OkHttpDataSource.Factory {
+        // OkHttpDataSource 与 BiliApiClient 共用同一连接池：请求头（UA / Referer / Origin / Cookie）
+        // 由客户端拦截器按域名注入，播放器侧无需再手动拼头。
+        return OkHttpDataSource.Factory(callFactory)
     }
 
     /** 走共享缓存的 MediaSource：缓存 key 由 URL 映射到稳定 key，忽略缓存异常避免影响播放。 */

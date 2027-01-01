@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.roc9579.biliflow"
         minSdk = 26
         targetSdk = 36
-        versionCode = 50
-        versionName = "0.31.2"
+        versionCode = 51
+        versionName = "0.32.0"
     }
 
     // 发布签名密钥优先从 local.properties 读取（本机开发构建与 CI 同签名，该文件不入库）；
@@ -98,6 +98,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
     implementation("androidx.media3:media3-session:1.11.1")
+    // 播放器 CDN 数据源走 OkHttp：与 API 客户端共享连接池，预连接（DNS+TCP+TLS）可被播放器复用
+    implementation("androidx.media3:media3-datasource-okhttp:1.11.1")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // 仅用于把官方扫码登录下发的 URL 编码成本地二维码，不联网、不传输任何内容

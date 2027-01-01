@@ -67,4 +67,50 @@ data class PlayStreams(
         } else {
             0f
         }
+
+    /** 序列化为紧凑 JSON：供 playUrl 跨会话磁盘缓存（官方签名 URL 有时效，缓存必须带时间戳并按 TTL 淘汰）。 */
+    fun toJson(): String {
+        val obj = org.json.JSONObject()
+        obj.put("videoUrl", videoUrl)
+        audioUrl?.let { obj.put("audioUrl", it) }
+        obj.put("currentQn", currentQn)
+        obj.put("videoWidth", videoWidth)
+        obj.put("videoHeight", videoHeight)
+        val qArr = org.json.JSONArray()
+        qualities.forEach { q ->
+            val qo = org.json.JSONObject()
+            qo.put("qn", q.qn)
+            qo.put("label", q.label)
+            qo.put("shortLabel", q.shortLabel)
+            qo.put("available", q.available)
+            qArr.put(qo)
+        }
+        obj.put("qualities", qArr)
+        return obj.toString()
+    }
+
+    companion object {
+        /** 从 JSON 反序列化；结构不符 / 缺关键字段返回 null（磁盘缓存损坏时的恢复操作）。 */
+        fun fromJson(text: String): PlayStreams? = runCatching {
+            val obj = org.json.JSONObject(text)
+            val qArr = obj.optJSONArray("qualities") ?: org.json.JSONArray()
+            val qualities = (0 until qArr.length()).mapNotNull { i ->
+                val qo = qArr.optJSONObject(i) ?: return@mapNotNull null
+                QualityOption(
+                    qn = qo.optInt("qn", 0),
+                    label = qo.optString("label", ""),
+                    shortLabel = qo.optString("shortLabel", qo.optString("label", "")),
+                    available = qo.optBoolean("available", true)
+                )
+            }
+            PlayStreams(
+                videoUrl = obj.getString("videoUrl"),
+                audioUrl = obj.optString("audioUrl").takeIf { it.isNotEmpty() },
+                currentQn = obj.optInt("currentQn", 0),
+                qualities = qualities,
+                videoWidth = obj.optInt("videoWidth", 0),
+                videoHeight = obj.optInt("videoHeight", 0)
+            )
+        }.getOrNull()
+    }
 }

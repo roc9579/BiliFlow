@@ -26,6 +26,14 @@
             </intent-filter>
         </activity>
 
+        <!-- M-3 技术探针（ROADMAP 主线）：验证 SurfaceView 原生 View 层级下的位置 / alpha / visibility 同步，
+             仅由验收脚本经 adb 启动，无桌面入口；只播放内置示例视频，不联网。 -->
+        <activity
+            android:name=".SurfaceViewProbeActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:screenOrientation="portrait" />
+
         <service
             android:name=".player.PlaybackService"
             android:exported="true"

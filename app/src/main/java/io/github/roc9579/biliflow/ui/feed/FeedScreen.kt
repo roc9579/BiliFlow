@@ -1585,6 +1585,8 @@ fun FeedScreen(
             )
             if (result == null && attempt == 0) {
                 prefetchCache = prefetchCache - video.id
+                // 磁盘缓存的 playUrl 也可能已过期：整组失效，重试重新解析
+                vm.invalidatePlayUrl(video)
                 kotlinx.coroutines.delay(1_200L)
             }
         }

@@ -24,7 +24,8 @@ val appModule = module {
     single { AccountSession(get(), get()) }
 
     // 第二个参数是 SettingsStore：只读取 preloadTierOverride 决定预载强度档位，主 Player 仍全局唯一
-    single { PlayerController(androidContext(), get()) { get<CredentialStore>().cookieHeader() } }
+    // 第三参数：播放器 CDN 数据源与 API 客户端共享 OkHttp 连接池（M-2 预连接复用）
+    single { PlayerController(androidContext(), get(), get<BiliApiClient>().http) }
     // M2 默认接真实数据源；示例源保留为离线兜底，由 UI 在异常时切换
     single<FeedRepository> { BiliFeedRepository(get(), get(), get(), get()) }
 }
