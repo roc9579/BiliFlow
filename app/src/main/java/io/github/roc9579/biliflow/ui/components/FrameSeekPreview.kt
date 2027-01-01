@@ -44,7 +44,7 @@ import kotlin.math.roundToInt
 private const val StripStepMs = 1_000L
 private val StripCellWidth = 48.dp
 private val StripHeight = 52.dp
-private const val StripHalfCells = 3
+private const val StripHalfCells = 2
 
 /**
  * 进度条长按「精准调节」浮层（参考抖音/B 站帧级进度预览）：
@@ -89,7 +89,7 @@ fun FrameSeekPreview(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(Color.Black.copy(alpha = 0.62f))
+            .background(Color.Black.copy(alpha = 0.86f))
             .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -143,7 +143,7 @@ fun FrameSeekPreview(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "  精准调节进度中",
+                text = "  左右滑动调帧 · 点空白退出",
                 color = BiliFlowTokens.BiliPink,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium

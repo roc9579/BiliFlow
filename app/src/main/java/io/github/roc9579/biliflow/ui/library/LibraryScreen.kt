@@ -138,8 +138,9 @@ fun LibraryScreen(
         }
     }
 
-    // 每次进入本页都从 page=1 实时拉取，不做任何本地缓存
-    LaunchedEffect(visible, spec, repository) { if (visible) load(reset = true) }
+    // 每次进入本页都从 page=1 实时拉取，不做任何本地缓存；收藏夹页改为分组实时加载
+    val isFavorites = spec == CustomFeedSpec.Favorites
+    LaunchedEffect(visible, spec, repository) { if (visible && !isFavorites) load(reset = true) }
 
     androidx.compose.animation.AnimatedVisibility(
         visible = visible,
@@ -199,13 +200,21 @@ fun LibraryScreen(
             HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "与官方账号实时同步 · 按官方顺序排列 · 点击任意视频进入刷流",
+                text = if (isFavorites) "全部收藏夹分组展示 · 与官方账号实时同步 · 点击任意视频进入刷流"
+                else "与官方账号实时同步 · 按官方顺序排列 · 点击任意视频进入刷流",
                 color = BiliFlowTokens.TextMuted,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
             )
 
             Box(modifier = Modifier.fillMaxSize().weight(1f)) {
+                if (isFavorites) {
+                    // 收藏夹：展示全部收藏夹分组（默认收藏夹 + 自建收藏夹），组内按官方顺序加载
+                    FavoritesGroups(
+                        repository = repository,
+                        onOpenVideo = onOpenVideo
+                    )
+                } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     itemsIndexed(items, key = { _, video -> video.id }) { _, video ->
                         VideoCardRow(video) { onOpenVideo(items, video.id, page) }
@@ -247,6 +256,7 @@ fun LibraryScreen(
                             )
                         }
                     }
+                }
                 }
             }
         }

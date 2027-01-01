@@ -52,6 +52,16 @@ class MainActivity : ComponentActivity(), KoinComponent {
         super.onDestroy()
     }
 
+    /** 静音态下按音量加 / 减键解除静音（随后仍按系统默认行为调整媒体音量）。 */
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+        ) {
+            controller.unmuteIfMuted()
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     /** 离开前台立即暂停：后台播放默认关闭，只有用户在设置中主动开启或处于小窗时才允许继续。 */
     override fun onStop() {
         super.onStop()

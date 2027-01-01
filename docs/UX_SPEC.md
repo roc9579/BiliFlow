@@ -17,7 +17,8 @@
 | 上下滑 | Pager 切页并提前起播（跨过半页即换源） |
 | 左右横滑 / 点顶栏胶囊 | 推荐关注热门三来源整页切换 |
 | 双指捏合 | 画面缩放 1.0–4.0x |
-| 长按进度条 | 帧级精细调节（胶片预览） |
+| 长按进度条 | 帧级精细调节：长按不触发点击、保持当前进度；触发后弹出帧画面队列，松手保留，左右滑动调帧，点空白退出并恢复播放 |
+| 单击倍速按钮 | 向左弹出玻璃胶囊展示倍速档位（可横向滚动），选中生效并缩回 |
 | 左缘滑出 | 侧边栏抽屉 |
 
 - 双击窗口 250ms，命中双击必须取消待执行单击；手势识别后 `consume()`，右侧互动栏按钮自行消费事件。
@@ -29,7 +30,7 @@
 
 1. **App 级单例 `PlayerController` 持有 5 个固定 ExoPlayer 槽位**（主播放 / 预览 = 下一张 / 保留 = 上一张 / 2 个来源待命；低端只用主槽位）。运行期**绝不新建 / 重建 Player 或 PlayerView**；禁止在 Composable 内建 Player、发请求。
 2. **切页 / 切源优先角色互换（零重载）**：目标视频已被预览 / 保留 / 待命槽位承载时，直接把该槽位升级为主播放（不 setMediaSource / 不 prepare / 不重建视图）；只有目标未被承载或槽位不可用才回退主槽位重载，且依然不新建实例。
-3. **视频层统一 TextureView**：SurfaceView 多槽位 HWC 层与 Compose `graphicsLayer` 变换不同步（v0.31.0 实测卡帧 / UI 与视频分离），不得再启用，除非改为纯 View 层变换并全场景回归。
+3. **视频层统一原生 `SlotVideoStage`（SurfaceView 直通合成）**：5 个固定槽位收进原生容器、`withFrameNanos` 同步轨道；Android 13 及以下 `SurfaceView.setAlpha` 不生效，不可见槽位一律用**位移移出屏幕**隐藏；容器 alpha 恒为 1（Android 15+ 与 SurfaceView.alpha 相乘会整屏黑）。不得回退为 Compose `graphicsLayer` 直接变换 SurfaceView。
 4. **帧隔离**：逐帧变化的动画值、滚动偏移、播放进度只允许在 `graphicsLayer{}` / `drawBehind` / `Canvas` 绘制 lambda 中读取，组合期禁止读取（动画期间根作用域重组 = 0）。
 5. 主线程禁令：不同步访问 Keystore / 磁盘 / 同步 binder；禁用整屏 `RenderEffect` / `Modifier.blur`；重型浮层（面板 / 抽屉 / 卡片页）只在可见或退场期间入组合，隐藏后延迟卸载。
 6. `playUrl` 在 ViewModel 内按 `bvid_cid_qn` 缓存，回滑同一视频不得重新请求；预载 / 待命槽位按设备分级（`PlaybackTuning`）门控，滑动中让带宽给当前视频。

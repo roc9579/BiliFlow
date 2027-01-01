@@ -7,7 +7,7 @@ import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
-import android.util.Log
+import io.github.roc9579.biliflow.util.AppLog as Log
 import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.TextureView
@@ -26,6 +26,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -47,6 +48,7 @@ import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.pager.PagerDefaults
@@ -98,6 +100,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -292,6 +295,12 @@ fun FeedScreen(
     /** 松手瞬间的水平速度（px/s）与轨道宽度：交接给切源弹簧作初速度，跟手不「先停再动」 */
     var sourceDragVelocity by remember { mutableFloatStateOf(0f) }
     var sourceDragWidthPx by remember { mutableFloatStateOf(0f) }
+    /** 倍速胶囊是否展开（点击倍速按钮后向左弹出） */
+    var showSpeedMenu by remember { mutableStateOf(false) }
+    /** 长按进度条精细调节：长按触发后进入，松手保持，左右滑动调帧，点空白退出 */
+    var fineActive by remember { mutableStateOf(false) }
+    var fineFraction by remember { mutableFloatStateOf(0f) }
+    var fineLastSeekAt by remember { mutableLongStateOf(0L) }
     /** 预览层负责的页索引（通常是 settledPage + 1）：主播放器接管当前页后才前移 */
     var previewPage by remember { mutableIntStateOf(1) }
     var feedSwitching by remember { mutableStateOf(false) }
@@ -778,7 +787,8 @@ fun FeedScreen(
     /** 运行时读取的最新值，避免 pointerInput 闭包过期 */
     val canSwipeSource by rememberUpdatedState(
         if (customFeed != null || feedSwitching || showDrawer || showSearch || showLibrary != null ||
-            showComments || captionExpanded || showQuickActions || showAccountSheet || showAuthorSheet != null
+            showComments || captionExpanded || showQuickActions || showAccountSheet || showAuthorSheet != null ||
+            showSpeedMenu || fineActive
         ) false else true
     )
     val loggedInState by rememberUpdatedState(activeRepository.isLoggedIn)
@@ -1293,6 +1303,8 @@ fun FeedScreen(
 
     /** 进入长按帧预览前是否在播放：退出预览时按需恢复 */
     var fineWasPlaying by remember { mutableStateOf(false) }
+    /** 静音态（默认静音）：音频行右侧显示静音图标，点击或按音量加减键解除 */
+    val muted by controller.muted.collectAsState()
     var playbackSpeed by remember {
         mutableFloatStateOf(if (settings.rememberSpeed) settings.lastSpeed else 1f)
     }
@@ -1313,11 +1325,67 @@ fun FeedScreen(
     var lockProgress by remember { mutableFloatStateOf(0f) }
     // 清晰度档位已在上方声明（切源角色互换同步使用）；0 表示自动，档位列表只来自 playurl 的 support_formats
     var showQualityPicker by remember { mutableStateOf(false) }
+    /** 长按触发精细调节：不改变当前进度，暂停在当前位置，弹出帧画面队列 */
+    fun enterFineSeek(anchorFraction: Float) {
+        if (!fineActive) {
+            fineWasPlaying = controller.player.playWhenReady || controller.player.isPlaying
+            controller.player.pause()
+            controller.setScrubbingMode(true)
+        }
+        fineActive = true
+        fineFraction = anchorFraction.coerceIn(0f, 1f)
+        fineLastSeekAt = SystemClock.uptimeMillis()
+    }
+
+    /** 精细调节拖动：按帧更新预览位置并节流 seek，让主画面跟手变化 */
+    fun dragFineSeek(fraction: Float) {
+        if (!fineActive) return
+        fineFraction = fraction.coerceIn(0f, 1f)
+        val duration = controller.progress.value.durationMs
+        if (duration > 0L) {
+            val now = SystemClock.uptimeMillis()
+            if (now - fineLastSeekAt >= 80L) {
+                fineLastSeekAt = now
+                controller.seekTo((fineFraction * duration).toLong())
+            }
+        }
+    }
+
+    /** 精细调节松手：落到当前帧，保持精细模式与帧队列（等待后续左右滑动或点空白退出） */
+    fun releaseFineSeek(fraction: Float) {
+        if (!fineActive) return
+        fineFraction = fraction.coerceIn(0f, 1f)
+        val duration = controller.progress.value.durationMs
+        if (duration > 0L) controller.seekTo((fineFraction * duration).toLong())
+    }
+
+    /** 点按空白区域：收起帧队列，应用当前帧并恢复原播放状态 */
+    fun dismissFineSeek() {
+        if (!fineActive) return
+        val duration = controller.progress.value.durationMs
+        if (duration > 0L) controller.seekTo((fineFraction * duration).toLong())
+        fineActive = false
+        controller.setScrubbingMode(false)
+        if (fineWasPlaying) controller.player.play()
+        fineWasPlaying = false
+    }
+
+    // 切到另一条视频时强制退出精细调节并收起倍速胶囊，避免残留状态作用在新视频上
+    LaunchedEffect(currentVideo?.id) {
+        showSpeedMenu = false
+        if (fineActive) {
+            fineActive = false
+            controller.setScrubbingMode(false)
+            fineWasPlaying = false
+        }
+    }
+
     /** 唤出合并面板的简介页签：与评论区互斥，并收起画质档位弹层（原视频详情面板入口） */
     fun openDetailSheet() {
         sheetTab = VideoSheetTab.Intro
         showComments = false
         showQualityPicker = false
+        showSpeedMenu = false
         captionExpanded = true
     }
     /** 双击画面中央 / 评论按钮唤出合并面板的评论页签：与简介页签、画质档位互斥，不暂停视频 */
@@ -1325,11 +1393,13 @@ fun FeedScreen(
         sheetTab = VideoSheetTab.Comments
         captionExpanded = false
         showQualityPicker = false
+        showSpeedMenu = false
         showComments = true
     }
     // 画质面板锚点：记录根容器与画质入口的实际位置，面板才能贴着入口正上方弹出
     var rootRect by remember { mutableStateOf(Rect.Zero) }
     var qualityAnchor by remember { mutableStateOf(Rect.Zero) }
+    var speedAnchor by remember { mutableStateOf(Rect.Zero) }
     // 弹幕：只读公开列表 + 本地开关（偏好持久化）
     var danmakuEnabled by remember { mutableStateOf(settings.danmakuEnabled) }
     var danmakuItems by remember { mutableStateOf(emptyList<DanmakuItem>()) }
@@ -2282,22 +2352,26 @@ fun FeedScreen(
             showLibrary = null
             showComments = false
             showQualityPicker = false
+            showSpeedMenu = false
             showQuickActions = false
             showDanmakuInput = false
             captionExpanded = false
             showAuthorSheet = null
             showAccountSheet = false
+            if (fineActive) dismissFineSeek()
         }
     }
 
     // 系统返回 / 侧滑返回：按层级逐页关闭当前覆盖层，只有回到主刷流页才退出应用
     BackHandler(
         enabled = !pipMode && (
-            showQualityPicker || showComments || captionExpanded || showSearch ||
+            fineActive || showSpeedMenu || showQualityPicker || showComments || captionExpanded || showSearch ||
                 showLibrary != null || showDrawer || customFeed != null
             )
     ) {
         when {
+            fineActive -> dismissFineSeek()
+            showSpeedMenu -> showSpeedMenu = false
             showQualityPicker -> showQualityPicker = false
             showComments -> showComments = false
             captionExpanded -> captionExpanded = false
@@ -3091,7 +3165,8 @@ fun FeedScreen(
                                 )
                             }
                         }
-                        // 倍速：圆形玻璃 + 长按下滑时内缘圆环动画（走满一圈即表示锁定就绪），点击按档位顺序循环切换
+                        // 倍速：圆形玻璃 + 长按下滑时内缘圆环动画（走满一圈即锁定就绪）；
+                        // 单击向左弹出玻璃胶囊展示全部倍速档位（可横向滚动），选中后缩回
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             val ringInset = (w * 0.010f).coerceIn(3.dp, 5.dp)
                             val ringStroke = (w * 0.008f).coerceIn(2.dp, 4.dp)
@@ -3110,16 +3185,10 @@ fun FeedScreen(
                             ) {
                                 LiquidGlassSurface(
                                     shape = CircleShape,
-                                    onClick = {
-                                        // 不做展开面板，直接按 0.75 → 1 → 1.25 → 1.5 → 2 → 3 循环切换
-                                        val nextIndex = SpeedOptions
-                                            .indexOfFirst { it >= playbackSpeed - 0.01f }
-                                            .let { if (it == -1) 0 else (it + 1) % SpeedOptions.size }
-                                        speedLocked = false
-                                        restoreOnLongPress = false
-                                        playbackSpeed = SpeedOptions[nextIndex]
-                                    },
-                                    highlighted = playbackSpeed != 1f || speedLocked,
+                                    onClick = { showSpeedMenu = !showSpeedMenu },
+                                    highlighted = playbackSpeed != 1f || speedLocked || showSpeedMenu,
+                                    // 记录倍速按钮实际位置，胶囊贴其左侧并垂直居中
+                                    onBounds = { if (isCurrentPage && speedAnchor != it) speedAnchor = it },
                                     modifier = Modifier.size(controlSize)
                                 ) {
                                     Text(
@@ -3144,6 +3213,77 @@ fun FeedScreen(
                             }
                             Spacer(Modifier.height(countGap))
                             Spacer(Modifier.height(countSlotHeight))
+                        }
+                    }
+
+                    if (currentVideo != null && showSpeedMenu && speedAnchor != Rect.Zero && rootRect != Rect.Zero) {
+                        // 点击外部空白收起倍速胶囊（低于胶囊层级，避免拦截选项点击）
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(1.4f)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { showSpeedMenu = false }
+                        )
+                        // 以倍速按钮实际 bounds 定位：胶囊右缘贴按钮左侧 gap，垂直与按钮圆心对齐
+                        val anchorLeftDp = with(density) { (speedAnchor.left - rootRect.left).toDp() }
+                        val anchorCenterYDp = with(density) { (speedAnchor.center.y - rootRect.top).toDp() }
+                        val capsuleHeight = 40.dp
+                        val capsuleMaxWidth = (anchorLeftDp - controlGap - sidePadding)
+                            .coerceAtLeast(160.dp)
+                        LiquidGlassSurface(
+                            shape = RoundedCornerShape(BiliFlowTokens.Capsule),
+                            opaque = true,
+                            contentPadding = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .zIndex(2f)
+                                .padding(
+                                    end = (w - anchorLeftDp + controlGap).coerceAtLeast(0.dp),
+                                    bottom = (h - anchorCenterYDp - capsuleHeight / 2).coerceAtLeast(0.dp)
+                                )
+                                .widthIn(max = capsuleMaxWidth)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .height(capsuleHeight - 8.dp)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                SpeedOptions.forEach { speed ->
+                                    val selected = kotlin.math.abs(speed - playbackSpeed) < 0.01f
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(BiliFlowTokens.Capsule))
+                                            .background(
+                                                if (selected) BiliFlowTokens.BiliPink.copy(alpha = 0.30f)
+                                                else Color.Transparent
+                                            )
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null
+                                            ) {
+                                                speedLocked = false
+                                                restoreOnLongPress = false
+                                                playbackSpeed = speed
+                                                showSpeedMenu = false
+                                            }
+                                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "${formatSpeed(speed)}x",
+                                            color = if (selected) BiliFlowTokens.BiliPink else BiliFlowTokens.TextPrimary,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -3253,6 +3393,27 @@ fun FeedScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            // 默认静音态：音频右侧显示静音图标，点击解除静音后图标消失；音量键同样可解除
+                            if (muted) {
+                                Spacer(Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) { controller.setMuted(false) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = AppIcons.SpeakerMuted,
+                                        contentDescription = "取消静音",
+                                        tint = BiliFlowTokens.BiliPink,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
                         }
                         // 手势提示文案已移除，留白由下方胶囊行与进度条上移补齐
                         Spacer(Modifier.height(h * 0.008f))
@@ -3280,7 +3441,10 @@ fun FeedScreen(
                             // 画质调节入口：点一下弹出档位面板（顶栏右侧已还原为搜索按钮）
                             LiquidGlassSurface(
                                 shape = RoundedCornerShape(BiliFlowTokens.Capsule),
-                                onClick = { showQualityPicker = !showQualityPicker },
+                                onClick = {
+                                    showSpeedMenu = false
+                                    showQualityPicker = !showQualityPicker
+                                },
                                 highlighted = showQualityPicker,
                                 // 记录入口实际位置，供面板贴在其正上方
                                 onBounds = { if (isCurrentPage && qualityAnchor != it) qualityAnchor = it }
@@ -3318,8 +3482,9 @@ fun FeedScreen(
 
                 }
 
-                if (isCurrentPage) {
+                if (isCurrentPage && !fineActive) {
                     // 7. 播放状态提示（仅当前页，随页一起滑动）：暂停时中央改为圆形透明玻璃 + 三角播放按钮（可点击恢复）
+                    // 精细调节期间暂停由长按触发，不显示中央播放按钮，避免遮挡帧预览画面
                     when (playState) {
                         PlayState.Paused -> {
                             // 圆形玻璃收小、三角图标放大，让图标与底圆的比例更协调
@@ -3380,23 +3545,14 @@ fun FeedScreen(
                     playing = isVisualPage && rawPlaybackState == PlaybackState.Playing,
                     // 长按精准调节：后台用当前视频流解帧做缩略图条与大图预览
                     videoUrl = if (isVisualPage) controller.currentVideoUrl else null,
-                    onFinePreviewChange = { fine ->
-                        if (isVisualPage) {
-                            if (fine) {
-                                fineWasPlaying = controller.player.playWhenReady
-                                controller.player.pause()
-                            } else {
-                                if (fineWasPlaying) controller.player.play()
-                                fineWasPlaying = false
-                            }
-                        }
-                    },
-                    // 精细拖动：暂停态下让主播放器 seek 到预览帧，画面实时跟随手指变化
-                    onFinePreviewPosition = { ms ->
-                        if (isVisualPage) controller.seekTo(ms)
-                    },
+                    // v0.34.0：长按不跳转、保持当前进度；松手后帧队列保持，可继续左右滑动调帧，点空白退出
+                    fineActive = isVisualPage && fineActive,
+                    fineFraction = fineFraction,
+                    onFineActivate = { anchor -> if (isVisualPage) enterFineSeek(anchor) },
+                    onFineDrag = { fraction -> if (isVisualPage) dragFineSeek(fraction) },
+                    onFineRelease = { fraction -> if (isVisualPage) releaseFineSeek(fraction) },
                     onScrubbingChange = { active ->
-                        if (isVisualPage) controller.setScrubbingMode(active)
+                        if (isVisualPage && !fineActive) controller.setScrubbingMode(active)
                     },
                     // 与顶栏、右侧栏、文案共用同一横向基准：左顶点与文案左缘、
                     // 时间右缘与右侧按钮圆右缘分别对齐
@@ -3408,6 +3564,51 @@ fun FeedScreen(
                         // 与屏幕最下方留出一段区域（抖音式），避开系统手势区
                         .padding(bottom = h * 0.030f)
                 )
+
+                // 长按帧级精细调节激活后：全屏透明层接管左右滑动调帧与点空白退出；
+                // 松手后仍保留该层，直到点按空白区域才收起帧队列并恢复原播放状态
+                if (isVisualPage && fineActive) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(3f)
+                            .pointerInput(Unit) {
+                                val touchSlop = viewConfiguration.touchSlop
+                                val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                                awaitEachGesture {
+                                    val down = awaitFirstDown()
+                                    var dragging = false
+                                    var lastX = down.position.x
+                                    var finished = false
+                                    while (!finished) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                        if (change == null) { finished = true; continue }
+                                        val x = change.position.x
+                                        if (!dragging && abs(x - down.position.x) > touchSlop) {
+                                            dragging = true
+                                        }
+                                        if (dragging) {
+                                            val dx = x - lastX
+                                            if (dx != 0f) {
+                                                dragFineSeek(
+                                                    (fineFraction + dx / widthPx * FINE_SEEK_SCALE)
+                                                        .coerceIn(0f, 1f)
+                                                )
+                                            }
+                                            change.consume()
+                                        }
+                                        lastX = x
+                                        if (change.changedToUp() || !change.pressed) {
+                                            // 点按空白（未拖动）：收起帧队列并恢复原播放状态
+                                            if (!dragging) dismissFineSeek()
+                                            finished = true
+                                        }
+                                    }
+                                }
+                            }
+                    )
+                }
             }
             }
         }
@@ -4257,6 +4458,9 @@ private const val TAG_PERF = "BiliFlowPlayback"
 /** 倍速档位文字：去掉尾部的 0 与小数点（1f → "1"，0.75f → "0.75"，1.25f → "1.25"）。 */
 private fun formatSpeed(speed: Float): String =
     "%.2f".format(speed).trimEnd('0').trimEnd('.').ifEmpty { "1" }
+
+/** 长按精细调节灵敏度：横向滑过整屏宽度对应总时长的 8%（每像素约亚帧级）。 */
+private const val FINE_SEEK_SCALE = 0.08f
 
 /** 抖音式倍速档位。 */
 private val SpeedOptions = listOf(0.75f, 1f, 1.25f, 1.5f, 2f, 3f)

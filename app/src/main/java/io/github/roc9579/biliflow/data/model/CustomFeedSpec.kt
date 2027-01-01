@@ -32,3 +32,10 @@ sealed class CustomFeedSpec(open val label: String) {
     data object WatchLater : CustomFeedSpec("稍后再看")
     data object Favorites : CustomFeedSpec("收藏夹")
 }
+
+/** 收藏夹分组（v0.34.0）：官方 created/list-all 返回的全部收藏夹，按分组展示。 */
+data class FavFolder(
+    val id: Long,
+    val title: String,
+    val mediaCount: Int = 0
+)

@@ -187,6 +187,71 @@ object AppIcons {
         }.build()
     }
 
+    /** 表情按钮（抖音风格线性笑脸）：圆脸 + 两只圆点眼 + 上扬嘴角，替代系统 emoji 字符。 */
+    val Emoji: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Emoji",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(3.4f, 12f)
+                arcTo(8.6f, 8.6f, 0f, true, true, 20.6f, 12f)
+                arcTo(8.6f, 8.6f, 0f, true, true, 3.4f, 12f)
+                close()
+                // 微笑嘴角：从左侧略向下弯到右侧
+                moveTo(8.1f, 13.9f)
+                quadTo(12f, 17.6f, 15.9f, 13.9f)
+            }
+            path(
+                fill = SolidColor(Color.White),
+                strokeLineWidth = 0f
+            ) {
+                dot(8.7f, 9.6f, 1.05f)
+                dot(15.3f, 9.6f, 1.05f)
+            }
+        }.build()
+    }
+
+    /** 静音图标：喇叭 + 斜杠（默认静音态提示，点击或按音量键解除）。 */
+    val SpeakerMuted: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "SpeakerMuted",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(
+                stroke = SolidColor(Color.White),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // 喇叭本体
+                moveTo(4.2f, 9.6f)
+                lineTo(7.2f, 9.6f)
+                lineTo(11.2f, 5.8f)
+                lineTo(11.2f, 18.2f)
+                lineTo(7.2f, 14.4f)
+                lineTo(4.2f, 14.4f)
+                close()
+                // 静音斜杠（两条交叉线组成 X，比单斜杠更像「关掉声音」）
+                moveTo(15f, 9.6f)
+                lineTo(19.8f, 14.4f)
+                moveTo(19.8f, 9.6f)
+                lineTo(15f, 14.4f)
+            }
+        }.build()
+    }
+
     private fun heartIcon(name: String, filled: Boolean): ImageVector =
         ImageVector.Builder(
             name = name,

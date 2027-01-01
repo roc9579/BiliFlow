@@ -1385,7 +1385,13 @@ fun VideoSheet(
                                     ) { showEmoji = !showEmoji },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text("😊", fontSize = 20.sp)
+                                // 抖音风格线性笑脸图标（不用 emoji 字符），展开表情面板时高亮
+                                Icon(
+                                    imageVector = AppIcons.Emoji,
+                                    contentDescription = "表情",
+                                    tint = if (showEmoji) BiliFlowTokens.BiliPink else CommentMuted,
+                                    modifier = Modifier.size(23.dp)
+                                )
                             }
                             AnimatedVisibility(
                                 visible = draft.isNotBlank(),

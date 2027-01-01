@@ -27,6 +27,12 @@ interface FeedRepository {
     /** 临时来源（搜索结果 / UP 主投稿 / 历史 / 稍后再看 / 收藏夹），按官方返回顺序消费。 */
     suspend fun feedCustom(spec: CustomFeedSpec, page: Int, pageSize: Int = 20): List<VideoItem> = emptyList()
 
+    /** 当前账号的全部收藏夹分组（包含默认收藏夹与自建收藏夹）。 */
+    suspend fun favFolders(): List<io.github.roc9579.biliflow.data.model.FavFolder> = emptyList()
+
+    /** 指定收藏夹分组内的视频，按官方返回顺序分页。 */
+    suspend fun favFolderVideos(folderId: Long, page: Int, pageSize: Int = 20): List<VideoItem> = emptyList()
+
     suspend fun comments(video: VideoItem, page: Int = 1, sort: String = "2"): CommentPage = CommentPage(emptyList())
 
     /** 楼中楼回复列表。 */

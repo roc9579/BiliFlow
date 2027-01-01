@@ -5,7 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.util.Log
+import io.github.roc9579.biliflow.util.AppLog as Log
 import android.view.FrameMetrics
 import android.view.Window
 import android.view.WindowManager

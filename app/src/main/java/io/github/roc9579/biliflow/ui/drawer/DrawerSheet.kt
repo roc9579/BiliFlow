@@ -31,20 +31,29 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.WatchLater
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import android.content.Intent
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import io.github.roc9579.biliflow.util.AppLog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -105,6 +114,32 @@ fun DrawerSheet(
     val dismiss by rememberUpdatedState(onDismiss)
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val context = LocalContext.current
+    // 反馈：导出应用日志（含崩溃记录），交给系统分享面板发给开发者定位问题
+    fun exportLogsAndShare() {
+        scope.launch {
+            val file = withContext(Dispatchers.IO) { AppLog.exportReport(context) }
+            if (file == null) {
+                Toast.makeText(context, "日志导出失败，请稍后重试", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val shared = runCatching {
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "BiliFlow ${BuildConfig.VERSION_NAME} 反馈日志")
+                    putExtra(Intent.EXTRA_TEXT, "BiliFlow ${BuildConfig.VERSION_NAME} 运行日志，请描述遇到的问题与复现步骤。")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "导出反馈日志"))
+                true
+            }.getOrDefault(false)
+            if (!shared) {
+                Toast.makeText(context, "日志已保存：${file.absolutePath}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     val drawerWidthPx = with(density) { 310.dp.toPx() }
     val dismissThresholdPx = drawerWidthPx * 0.20f
     var dragRaw by remember { mutableFloatStateOf(0f) }
@@ -232,7 +267,8 @@ fun DrawerSheet(
                                 onOpenAccount = onOpenAccount,
                                 onSelectCustomFeed = onSelectCustomFeed,
                                 onOpenSettings = { page = DrawerPage.Settings },
-                                onOpenAbout = { page = DrawerPage.About }
+                                onOpenAbout = { page = DrawerPage.About },
+                                onExportFeedback = { exportLogsAndShare() }
                             )
                         }
                         DrawerPage.Settings -> Box(modifier = Modifier.fillMaxSize()) {
@@ -260,7 +296,8 @@ private fun MenuPage(
     onOpenAccount: () -> Unit,
     onSelectCustomFeed: (CustomFeedSpec) -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenAbout: () -> Unit
+    onOpenAbout: () -> Unit,
+    onExportFeedback: () -> Unit
 ) {
     // 顶部账号卡
     Row(
@@ -342,7 +379,7 @@ private fun MenuPage(
     DrawerItem(
         icon = Icons.Filled.Star,
         title = "收藏夹",
-        subtitle = "官方默认收藏夹实时同步，卡片列表（需登录）"
+        subtitle = "全部收藏夹分组实时同步，卡片列表（需登录）"
     ) {
         onDismiss()
         onSelectCustomFeed(CustomFeedSpec.Favorites)
@@ -357,6 +394,10 @@ private fun MenuPage(
     }
     DrawerItem(icon = Icons.Filled.Info, title = "关于", subtitle = "开源协议、隐私与非官方声明") {
         onOpenAbout()
+    }
+    // 反馈：一键导出运行日志与崩溃记录，用于定位问题
+    DrawerItem(icon = Icons.Filled.Feedback, title = "反馈", subtitle = "导出运行日志，分析问题与崩溃") {
+        onExportFeedback()
     }
 }
 
@@ -590,16 +631,30 @@ private fun SettingsPage(
             }
         }
         Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
+        // 与评论输入框同款：圆角胶囊 + 半透明底 + 无边框 + 粉色光标
+        BasicTextField(
             value = settings.danmakuBlockWords,
             onValueChange = { settings.danmakuBlockWords = it; onChanged() },
-            placeholder = { Text("屏蔽词，用逗号分隔", color = BiliFlowTokens.TextMuted, fontSize = 12.sp) },
-            singleLine = true,
             modifier = Modifier.fillMaxWidth(),
-            colors = TextFieldDefaults.colors(
-                focusedTextColor = BiliFlowTokens.TextPrimary,
-                unfocusedTextColor = BiliFlowTokens.TextPrimary
-            )
+            textStyle = TextStyle(color = BiliFlowTokens.TextPrimary, fontSize = 14.sp),
+            cursorBrush = SolidColor(BiliFlowTokens.BiliPink),
+            singleLine = true,
+            decorationBox = { innerTextField ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(21.dp))
+                        .background(Color.White.copy(alpha = 0.09f))
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    if (settings.danmakuBlockWords.isEmpty()) {
+                        Text("屏蔽词，用逗号分隔", color = BiliFlowTokens.TextMuted, fontSize = 13.sp)
+                    }
+                    innerTextField()
+                }
+            }
         )
 
         Spacer(Modifier.height(12.dp))

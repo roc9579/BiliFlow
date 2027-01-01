@@ -2,7 +2,7 @@ package io.github.roc9579.biliflow.player
 
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
+import io.github.roc9579.biliflow.util.AppLog as Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -254,6 +254,32 @@ class PlayerController(
     private var currentSpeed = 1f
 
     /**
+     * 静音状态（v0.34.0）：进入应用默认静音，音频行右侧显示静音图标；
+     * 点击图标或在静音态按音量加减键解除静音（不持久化，每次启动重新静音）。
+     */
+    private val _muted = MutableStateFlow(true)
+    val muted: StateFlow<Boolean> = _muted.asStateFlow()
+
+    /** 切换静音：只让当前主槽位在非静音时出声，其余槽位（预览 / 保留 / 待命 / 预载）恒静音。 */
+    fun setMuted(muted: Boolean) {
+        if (_muted.value == muted) return
+        _muted.value = muted
+        runCatching {
+            for (i in 0 until SLOT_COUNT) {
+                slotPlayers[i].volume = if (i == mainSlotIndex && !muted) 1f else 0f
+            }
+        }
+        Log.d(TAG, "mute=$muted")
+    }
+
+    /** 静音态下按音量键：解除静音并返回是否发生了切换。 */
+    fun unmuteIfMuted(): Boolean {
+        if (!_muted.value) return false
+        setMuted(false)
+        return true
+    }
+
+    /**
      * 固定物理播放器槽位（中高端 5 个，低端只使用前 3 个）：承担「主播放 / 预览（下一张卡片）/
      * 保留（上一张主卡片）/ 两个来源待命（其它来源卡片当前视频）」，角色通过 [promoteAnyToMain] /
      * [promoteStandbyToMain] 互换。实例只在构造时创建一次，运行期绝不新建 / 重建 ExoPlayer；
@@ -282,8 +308,8 @@ class PlayerController(
                 repeatMode = Player.REPEAT_MODE_OFF
                 // P2-4 帧率匹配：120Hz 屏播 30fps 源时避免无缝切换失败带来的重复帧抖动
                 setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
-                // 初始槽位 0 为主播放（出声），其余为静音待命；角色互换时同步切换 volume
-                volume = if (index == 0) 1f else 0f
+                // 主槽位按静音状态出声（默认静音），其余为静音待命；角色互换时同步切换 volume
+                volume = if (index == 0 && !_muted.value) 1f else 0f
             }
             players[index].addListener(slotListeners[index])
         }
@@ -1266,7 +1292,7 @@ class PlayerController(
     private fun applyPromotedMain(slot: Int, videoId: String, play: Boolean, fromRole: String) {
         val p = slotPlayers[slot]
         stickyMainError = null
-        p.volume = 1f
+        p.volume = if (_muted.value) 0f else 1f
         p.playbackParameters = PlaybackParameters(currentSpeed)
         slotPauseOnFirstFrame[slot] = false
         _mainSlot.value = mainSlotIndex

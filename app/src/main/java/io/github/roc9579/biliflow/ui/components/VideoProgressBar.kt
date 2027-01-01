@@ -113,18 +113,22 @@ fun VideoProgressBar(
     fps: Int = 30,
     /** 当前视频的播放地址：长按精细调节时用它后台解出时间轴缩略图与精确帧预览 */
     videoUrl: String? = null,
-    /** 进入 / 退出长按精细预览（进入时暂停播放、退出时按需恢复） */
-    onFinePreviewChange: (Boolean) -> Unit = {},
-    /** 长按精细拖动时实时预览位置：让播放器暂停并 seek 到该帧，画面跟手变化 */
-    onFinePreviewPosition: (Long) -> Unit = {},
-    /** 进入 / 退出拖动（含精细模式）：供播放器开启 / 关闭 scrubbing mode 加速 seek */
+    /** 长按精细调节是否激活（v0.34.0：由外层持有，松手后保持帧队列，点空白才退出） */
+    fineActive: Boolean = false,
+    /** 精细调节当前预览位置（0..1） */
+    fineFraction: Float = 0f,
+    /** 长按触发：传入当前播放位置比例作为锚点（不改进度），由外层暂停并展示帧队列 */
+    onFineActivate: (Float) -> Unit = {},
+    /** 精细调节左右滑动：更新预览帧位置，由外层节流 seek */
+    onFineDrag: (Float) -> Unit = {},
+    /** 精细调节松手：落到该帧，保持帧队列 */
+    onFineRelease: (Float) -> Unit = {},
+    /** 进入 / 退出普通拖动（含精细模式）：供播放器开启 / 关闭 scrubbing mode 加速 seek */
     onScrubbingChange: (Boolean) -> Unit = {},
     horizontalPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     var dragging by remember { mutableStateOf(false) }
-    /** 长按进入帧级精细调节：拖动灵敏度降为 [FineSeekScale]，气泡同时显示毫秒与帧号 */
-    var fineMode by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     /** 总时长：只用于精细预览浮层的可见性与尺寸换算，低频轮询即可（只在变化时写状态） */
     var durationMs by remember { mutableLongStateOf(0L) }
@@ -159,10 +163,12 @@ fun VideoProgressBar(
         videoUrl?.takeIf { it.isNotBlank() }?.let { FrameThumbnailLoader(it) }
     }
     val density = LocalDensity.current
+    // 释放只跟视频地址（frameLoader 重建）绑定：v0.34.0 修复——原先 onDispose 同时挂在 playing 上，
+    // 长按暂停播放会让 playing 翻转并提前释放 Retriever，导致帧队列永远取不到帧（frameAt 直接返回 null）
+    DisposableEffect(frameLoader) {
+        onDispose { frameLoader?.releaseAsync() }
+    }
     DisposableEffect(frameLoader, playing, density) {
-        // 不再在每次组合 / 切视频时 warmUp（v0.33.1）：每划过一条视频就起一个
-        // MediaMetadataRetriever 去探测流（旧机实测 0.3–2.6s），快速连滑时堆积十几个 MMR
-        // 抢解码器与网络、拖卡主线程。改为用户真正长按进入精细调节时再建立（见下方 LaunchedEffect）。
         // P2-7 帧级预览预生成：播放稳定 4s 后低优先级预取当前时间点 ±2s 的 5 格缩略图，
         // 长按胶片条时直接命中 LruCache；切视频 / 暂停 / 离开页面立即取消，不与起播抢带宽
         var preJob: kotlinx.coroutines.Job? = null
@@ -177,15 +183,13 @@ fun VideoProgressBar(
                 }
             }
         }
-        // 异步释放：onDispose 在组合阶段运行于主线程，MediaMetadataRetriever.release() 同步调用会卡 UI
         onDispose {
             preJob?.cancel()
-            frameLoader?.releaseAsync()
         }
     }
     // 长按进入精细调节时才建立 Retriever（v0.33.1）：避免滑动经过的每条视频都起 MMR 探测
-    LaunchedEffect(fineMode, frameLoader) {
-        if (fineMode) frameLoader?.warmUp()
+    LaunchedEffect(fineActive, frameLoader) {
+        if (fineActive) frameLoader?.warmUp()
     }
 
     val context = LocalContext.current
@@ -208,9 +212,10 @@ fun VideoProgressBar(
 
     val latestDuration by rememberUpdatedState(durationMs)
     val latestOnSeek by rememberUpdatedState(onSeek)
-    val latestOnFineChange by rememberUpdatedState(onFinePreviewChange)
+    val latestOnFineActivate by rememberUpdatedState(onFineActivate)
+    val latestOnFineDrag by rememberUpdatedState(onFineDrag)
+    val latestOnFineRelease by rememberUpdatedState(onFineRelease)
     val latestOnScrubbingChange by rememberUpdatedState(onScrubbingChange)
-    val latestOnFinePosition by rememberUpdatedState(onFinePreviewPosition)
     val latestProvider by rememberUpdatedState(progressProvider)
 
     Box(
@@ -224,13 +229,13 @@ fun VideoProgressBar(
         ) {
             // 长按精准调节浮层：放在进度条上方（Column 向上增高，外层底部对齐，进度条仍在原位）
             AnimatedVisibility(
-                visible = fineMode && frameLoader != null && durationMs > 0L,
+                visible = fineActive && frameLoader != null && durationMs > 0L,
                 enter = fadeIn(tween(120)),
                 exit = fadeOut(tween(120))
             ) {
                 FrameSeekPreview(
                     loader = frameLoader,
-                    centerMs = (dragFraction * durationMs).toLong(),
+                    centerMs = (fineFraction.coerceIn(0f, 1f) * durationMs).toLong(),
                     durationMs = durationMs,
                     fps = fps,
                     modifier = Modifier.padding(bottom = 52.dp)
@@ -273,41 +278,38 @@ fun VideoProgressBar(
                             .pointerInput(Unit) {
                                 val widthPx = size.width.toFloat().coerceAtLeast(1f)
                                 val touchSlop = viewConfiguration.touchSlop
-                                val longPressMs = viewConfiguration.longPressTimeoutMillis.coerceAtLeast(280L)
+                                val longPressMs = viewConfiguration.longPressTimeoutMillis.coerceAtLeast(380L)
                                 fun fractionAt(x: Float) = (x / widthPx).coerceIn(0f, 1f)
+                                fun durationNow(): Long =
+                                    latestProvider?.invoke()?.durationMs?.takeIf { it > 0L } ?: latestDuration
                                 awaitEachGesture {
                                     val down = awaitFirstDown()
                                     down.consume()
-                                    dragging = true
-                                    fineMode = false
-                                    latestOnScrubbingChange(true)
-                                    dragFraction = fractionAt(down.position.x)
+                                    val downAt = SystemClock.uptimeMillis()
+                                    val downX = down.position.x
+                                    // mode：0 待定（短按 = 点击跳转 / 长按 = 精细调节），1 普通拖动，2 精细调节
+                                    var mode = 0
+                                    var fineAnchor = 0f
+                                    var lastX = downX
                                     var finished = false
-                                    var longPressArmed = true
-                                    var fineAnchorX = down.position.x
-                                    var fineAnchorFraction = dragFraction
-                                    var lastX = down.position.x
-                                    var downAt = SystemClock.uptimeMillis()
-                                    var lastFineSeekAt = 0L
                                     while (!finished) {
-                                        // 手指静止时不会有指针事件：长按窗口用超时等待，超时且未移动即进入精细模式
-                                        val event = if (!fineMode && longPressArmed) {
+                                        // 手指静止时不会有指针事件：待定阶段用超时等待长按窗口
+                                        val event = if (mode == 0) {
                                             val remain = (longPressMs - (SystemClock.uptimeMillis() - downAt)).coerceAtLeast(1L)
                                             withTimeoutOrNull(remain) { awaitPointerEvent() }
                                         } else {
                                             awaitPointerEvent()
                                         }
                                         if (event == null) {
-                                            fineMode = true
-                                            latestOnFineChange(true)
-                                            fineAnchorX = lastX
-                                            fineAnchorFraction = dragFraction
-                                            // 进入精细模式先跳到当前预览位置（暂停态下画面停在该帧）
-                                            val duration = latestDuration
-                                            if (duration > 0L) {
-                                                latestOnFinePosition((dragFraction * duration).toLong())
-                                                lastFineSeekAt = SystemClock.uptimeMillis()
-                                            }
+                                            // 长按触发：不执行点击跳转、不改变进度，以当前播放位置为锚点进入精细调节
+                                            mode = 2
+                                            val progress = latestProvider?.invoke()
+                                            val dur = progress?.durationMs ?: 0L
+                                            val cur = progress?.positionMs ?: 0L
+                                            fineAnchor = if (dur > 0L) {
+                                                (cur.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                                            } else 0f
+                                            latestOnFineActivate(fineAnchor)
                                             continue
                                         }
                                         val change = event.changes.firstOrNull { it.id == down.id }
@@ -316,38 +318,49 @@ fun VideoProgressBar(
                                             continue
                                         }
                                         lastX = change.position.x
-                                        if (!fineMode && longPressArmed && abs(lastX - down.position.x) > touchSlop) {
-                                            longPressArmed = false
+                                        if (mode == 0 && abs(lastX - downX) > touchSlop) {
+                                            // 先移动超过触摸阈值：按普通拖动处理，不再触发长按精细调节
+                                            mode = 1
+                                            dragging = true
+                                            dragFraction = fractionAt(lastX)
+                                            latestOnScrubbingChange(true)
                                         }
-                                        // 拖动过程只更新预览时间与滑块，不真正 seek，避免反复缓冲
-                                        dragFraction = if (fineMode) {
-                                            // 帧级精细调节：整条轨道对应 1/FineSeekScale 的时长，每像素约 1 帧
-                                            (fineAnchorFraction + (lastX - fineAnchorX) / widthPx * FineSeekScale)
+                                        if (mode == 2) {
+                                            val frac = (fineAnchor + (lastX - downX) / widthPx * FineSeekScale)
                                                 .coerceIn(0f, 1f)
-                                        } else {
-                                            fractionAt(lastX)
+                                            latestOnFineDrag(frac)
+                                            change.consume()
+                                        } else if (mode == 1) {
+                                            dragFraction = fractionAt(lastX)
+                                            change.consume()
                                         }
-                                        // 精细模式拖动：节流 90ms 让播放器 seek 到预览帧，主画面跟手变化
-                                        val duration = latestDuration
-                                        if (fineMode && duration > 0L) {
-                                            val now = SystemClock.uptimeMillis()
-                                            if (now - lastFineSeekAt >= 90L) {
-                                                lastFineSeekAt = now
-                                                latestOnFinePosition((dragFraction * duration).toLong())
-                                            }
-                                        }
-                                        change.consume()
                                         if (change.changedToUp() || !change.pressed) {
-                                            // 抬手时统一跳转：点击即定位，拖动即落到松手位置（精细调节同样在松手时 seek）
-                                            if (duration > 0L) latestOnSeek((dragFraction * duration).toLong())
+                                            when (mode) {
+                                                1 -> {
+                                                    val duration = durationNow()
+                                                    if (duration > 0L) {
+                                                        latestOnSeek((dragFraction * duration).toLong())
+                                                    }
+                                                    dragging = false
+                                                    latestOnScrubbingChange(false)
+                                                }
+                                                2 -> {
+                                                    // 松手：落到当前帧但保持精细模式（帧队列保留，等待后续左右滑动 / 点空白退出）
+                                                    val frac = (fineAnchor + (lastX - downX) / widthPx * FineSeekScale)
+                                                        .coerceIn(0f, 1f)
+                                                    latestOnFineRelease(frac)
+                                                }
+                                                else -> {
+                                                    // 快速点击：保持原行为，跳转到点击位置
+                                                    val duration = durationNow()
+                                                    if (duration > 0L) {
+                                                        latestOnSeek((fractionAt(downX) * duration).toLong())
+                                                    }
+                                                }
+                                            }
                                             finished = true
                                         }
                                     }
-                                    val wasFine = fineMode
-                                    dragging = false
-                                    fineMode = false
-                                    if (wasFine) latestOnFineChange(false)
-                                    latestOnScrubbingChange(false)
                                 }
                             },
                         contentAlignment = Alignment.CenterStart
@@ -378,6 +391,7 @@ fun VideoProgressBar(
                             val progress = provider?.invoke() ?: PlaybackProgress()
                             val durationMsNow = progress.durationMs
                             val fraction = when {
+                                fineActive -> fineFraction.coerceIn(0f, 1f)
                                 dragging -> dragFraction
                                 durationMsNow > 0L ->
                                     (progress.positionMs.toFloat() / durationMsNow.toFloat()).coerceIn(0f, 1f)
@@ -409,7 +423,7 @@ fun VideoProgressBar(
                                     cornerRadius = radius
                                 )
                             }
-                            if (!boosted || dragging) {
+                            if (!boosted || dragging || fineActive) {
                                 // 已播放层（浅粉）
                                 if (fraction > 0f) {
                                     drawRoundRect(
@@ -427,8 +441,8 @@ fun VideoProgressBar(
                                     drawNyanRainbowTail(flow = nyanFlow.value, tailHeight = tailPx, top = nyanTop)
                                 }
                             }
-                            // 拖动滑块：白色圆点跟随进度位置
-                            if (dragging) {
+                            // 拖动 / 精细调节滑块：白色圆点跟随进度位置
+                            if (dragging || fineActive) {
                                 drawCircle(
                                     color = Color.White,
                                     radius = thumbSize.toPx() / 2f,
@@ -439,7 +453,7 @@ fun VideoProgressBar(
 
                         // 倍速播放时的经典 Nyan Cat 6 帧精灵：站在当前进度头部（拖动时让位给白色滑块）
                         // 位置在 offset 放置阶段逐帧读取（读 frameTick 建立帧依赖），不触发布局 / 重组
-                        if (boosted && !dragging) {
+                        if (boosted && !dragging && !fineActive) {
                             val catHeightPx = with(LocalDensity.current) { nyanCatHeight.toPx() }
                             val catWidthPx = catHeightPx * (NyanSpriteWidth / NyanSpriteHeight)
                             NyanCatSprite(
@@ -467,19 +481,14 @@ fun VideoProgressBar(
                             )
                         }
 
-                        // 拖动时上方时间气泡（跟随滑块，边界内收敛）；长按精细模式追加毫秒与帧号
-                        if (dragging) {
+                        // 拖动时上方时间气泡（跟随滑块，边界内收敛）；精细调节时由帧队列浮层展示毫秒与帧号
+                        if (dragging && !fineActive) {
                             val fraction = dragFraction
-                            val bubbleText = if (fineMode) {
-                                val ms = (fraction * durationMs).toLong()
-                                "${formatDurationMs(ms)} · 帧 ${frameIndex(ms, fps)}"
-                            } else {
-                                formatDuration((fraction * durationMs).toLong())
-                            }
-                            val bubbleHalf = (bubbleFontSize.value * (if (fineMode) 4.6f else 1.9f)).dp
+                            val bubbleText = formatDuration((fraction * durationMs).toLong())
+                            val bubbleHalf = (bubbleFontSize.value * 1.9f).dp
                             val bubbleX = (maxWidth * fraction - bubbleHalf)
                                 .coerceIn(0.dp, (maxWidth - bubbleHalf * 2f).coerceAtLeast(0.dp))
-                            if (!fineMode) Text(
+                            Text(
                                 text = bubbleText,
                                 color = Color.White,
                                 fontSize = bubbleFontSize,
@@ -504,7 +513,9 @@ fun VideoProgressBar(
                         dragFraction = dragFraction,
                         durationMs = durationMs,
                         fontSize = timeFontSize,
-                        areaWidth = timeAreaWidth
+                        areaWidth = timeAreaWidth,
+                        fineActive = fineActive,
+                        fineFraction = fineFraction
                     )
                 }
             }
@@ -521,17 +532,24 @@ private fun ProgressTimeLabel(
     dragFraction: Float,
     durationMs: Long,
     fontSize: TextUnit,
-    areaWidth: Dp
+    areaWidth: Dp,
+    fineActive: Boolean = false,
+    fineFraction: Float = 0f
 ) {
     var positionMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(provider, playing, dragging) {
-        if (dragging || provider == null) return@LaunchedEffect
+    LaunchedEffect(provider, playing, dragging, fineActive) {
+        if (dragging || fineActive || provider == null) return@LaunchedEffect
         while (true) {
             positionMs = provider().positionMs.coerceAtLeast(0L)
             delay(if (playing) 250L else 1_000L)
         }
     }
-    val shownPosition = if (dragging) (dragFraction * durationMs).toLong() else positionMs
+    val scrubbing = dragging || fineActive
+    val shownPosition = when {
+        fineActive -> (fineFraction.coerceIn(0f, 1f) * durationMs).toLong()
+        dragging -> (dragFraction * durationMs).toLong()
+        else -> positionMs
+    }
     Row(
         modifier = Modifier.width(areaWidth),
         horizontalArrangement = Arrangement.End,
@@ -539,7 +557,7 @@ private fun ProgressTimeLabel(
     ) {
         Text(
             text = formatDuration(shownPosition),
-            color = if (dragging) BiliFlowTokens.BiliPink else BiliFlowTokens.TextPrimary,
+            color = if (scrubbing) BiliFlowTokens.BiliPink else BiliFlowTokens.TextPrimary,
             fontSize = fontSize,
             fontWeight = FontWeight.Medium,
             maxLines = 1

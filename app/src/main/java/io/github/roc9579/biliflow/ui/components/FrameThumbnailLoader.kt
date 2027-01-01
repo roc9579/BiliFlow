@@ -1,7 +1,7 @@
 package io.github.roc9579.biliflow.ui.components
 
 import android.graphics.Bitmap
-import android.util.Log
+import io.github.roc9579.biliflow.util.AppLog as Log
 import android.media.MediaMetadataRetriever
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap

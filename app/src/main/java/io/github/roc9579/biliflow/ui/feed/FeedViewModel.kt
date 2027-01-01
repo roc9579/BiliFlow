@@ -1,7 +1,7 @@
 package io.github.roc9579.biliflow.ui.feed
 
 import android.app.Application
-import android.util.Log
+import io.github.roc9579.biliflow.util.AppLog as Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem

@@ -20,6 +20,8 @@ import org.koin.core.context.startKoin
 class BiliFlowApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
+        // 先装文件日志与崩溃捕获，保证后续启动 / 播放 / 网络日志都能被反馈导出
+        runCatching { io.github.roc9579.biliflow.util.AppLog.installCrashHandler(this) }
         startKoin {
             androidContext(this@BiliFlowApplication)
             modules(appModule)

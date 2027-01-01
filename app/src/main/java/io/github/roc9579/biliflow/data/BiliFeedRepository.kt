@@ -1055,10 +1055,39 @@ class BiliFeedRepository(
             .optJSONObject("data")?.optJSONArray("list") ?: return emptyList()
         val mediaId = folders.optJSONObject(0)?.optLong("id") ?: 0L
         if (mediaId <= 0L) return emptyList()
+        return favFolderVideos(mediaId, page, pageSize)
+    }
+
+    /** 当前账号的全部收藏夹分组（默认收藏夹 + 自建收藏夹），按官方返回顺序。 */
+    override suspend fun favFolders(): List<io.github.roc9579.biliflow.data.model.FavFolder> {
+        val mid = credentials.mid()
+        if (mid <= 0L) throw BiliApiException(-101, "收藏夹需要登录后才能使用")
+        val list = api.get(BiliEndpoints.FAV_FOLDERS, mapOf("up_mid" to mid.toString()))
+            .optJSONObject("data")?.optJSONArray("list") ?: return emptyList()
+        val parsed = (0 until list.length()).mapNotNull { i ->
+            val o = list.optJSONObject(i) ?: return@mapNotNull null
+            val id = o.optLong("id")
+            if (id <= 0L) return@mapNotNull null
+            io.github.roc9579.biliflow.data.model.FavFolder(
+                id = id,
+                title = cleanHtml(o.optString("title")).ifEmpty { "收藏夹" },
+                mediaCount = o.optInt("media_count")
+            )
+        }
+        io.github.roc9579.biliflow.util.AppLog.d(
+            "BiliFlowPlayback",
+            "favFolders count=${parsed.size}"
+        )
+        return parsed
+    }
+
+    /** 指定收藏夹分组内的视频列表（官方 resource/list 接口，按返回顺序）。 */
+    override suspend fun favFolderVideos(folderId: Long, page: Int, pageSize: Int): List<VideoItem> {
+        if (folderId <= 0L) return emptyList()
         val array = api.get(
             BiliEndpoints.FAV_RESOURCES,
             mapOf(
-                "media_id" to mediaId.toString(),
+                "media_id" to folderId.toString(),
                 "pn" to page.toString(),
                 "ps" to pageSize.toString(),
                 "platform" to "web"
