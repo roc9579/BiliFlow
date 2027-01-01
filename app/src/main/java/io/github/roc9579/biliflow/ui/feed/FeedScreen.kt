@@ -1,10 +1,15 @@
 package io.github.roc9579.biliflow.ui.feed
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import androidx.activity.compose.BackHandler
@@ -26,6 +31,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -57,6 +63,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -74,6 +81,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -133,6 +141,7 @@ import io.github.roc9579.biliflow.player.PlaybackProgress
 import io.github.roc9579.biliflow.player.PlaybackState
 import io.github.roc9579.biliflow.player.PlayerController
 import io.github.roc9579.biliflow.player.PreloadRequest
+import io.github.roc9579.biliflow.player.SlotVideoStage
 import io.github.roc9579.biliflow.player.VideoPlayer
 import io.github.roc9579.biliflow.ui.components.AppIcons
 import io.github.roc9579.biliflow.ui.components.FrameThumbnailLoader
@@ -161,6 +170,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.koin.compose.koinInject
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -287,8 +298,30 @@ fun FeedScreen(
     var showOutgoingBackdrop by remember { mutableStateOf(false) }
     var feedLoadedOnce by remember { mutableStateOf(false) }
     var outgoingVideo by remember { mutableStateOf<VideoItem?>(null) }
-    /** 播放器槽位各自的 TextureView（槽位固定绑定，角色互换不换视图） */
+    /** 播放器槽位各自的画面 SurfaceView（M-3：视频槽位迁入原生舞台，槽位固定绑定，角色互换不换视图） */
     val slotSurfaces = remember { arrayOfNulls<View>(controller.slotCount) }
+    /**
+     * M-3 原生视频舞台：5 个固定槽位的 PlayerView（SurfaceView 直通合成）收进一个原生容器，
+     * 轨道数学由下方帧循环同步到 View 属性（与旧 graphicsLayer 逐帧一致）；alpha 直接作用在
+     * SurfaceView 上——RenderNode alpha 不传播到独立 HWC 层（v0.31.0 失败根因，探针已验证）。
+     */
+    val slotStage = remember {
+        SlotVideoStage(context, controller.slotCount).apply {
+            for (s in 0 until controller.slotCount) {
+                setPlayer(s, controller.playerForSlot(s))
+                slotSurfaces[s] = videoSurface(s)
+            }
+        }
+    }
+    /** PixelCopy 读回线程：SurfaceView 抓帧的回调固定落在后台 HandlerThread，不阻塞主线程 */
+    val pixelCopyHandler = remember {
+        val thread = HandlerThread("biliflow-pixelcopy", android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            .apply { start() }
+        Pair(thread, Handler(thread.looper))
+    }
+    DisposableEffect(pixelCopyHandler) {
+        onDispose { pixelCopyHandler.first.quitSafely() }
+    }
     /** 切换瞬间冻结的旧视频帧（不依赖网络封面，避免重新加载造成黑帧） */
     var outgoingFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     /** 来源切换期间新页使用虚化氛围占位（避免闪清晰大图）；竖向滑动切条则直接显示封面 / 冻结帧 */
@@ -452,20 +485,21 @@ fun FeedScreen(
     /**
      * 抓取当前正在渲染的视频帧作为占位底图（冻结帧）。
      *
-     * 低端机降载（v0.20.0）：
+     * M-3：槽位画面为 SurfaceView，走 PixelCopy 后台读回（回调线程固定 [pixelCopyHandler]），
+     * 主线程只做非阻塞发起；TextureView 分支保留（PiP 场景 / 未来回退用）。
      * - 读回与亮度检测全部放到 [Dispatchers.Default] 后台线程，主线程不再同步阻塞；
-     * - 按设备分级下采样：低 / 中端 1/4 分辨率（≤1/4），高端 1/2，绝不抓全分辨率；
+     * - 按设备分级下采样（统一 1/4 分辨率），绝不抓全分辨率；
      * - 抓帧耗时 / 分辨率 / 成败写入 logcat（tag `BiliFlowPlayback`），用于真机前后对比。
-     * 恢复操作：TextureView 不可用、未就绪或抓帧异常只返回 null，由降采样封面占位兜底，
+     * 恢复操作：SurfaceView 不可用、未就绪或抓帧异常只返回 null，由降采样封面占位兜底，
      * 不影响播放，也绝不重建 Player 或 PlayerView。
      */
     suspend fun captureCurrentFrame(): ImageBitmap? {
         val tuning = controller.tuning
         if (!tuning.captureFrames) return null
-        val surface = slotSurfaces.getOrNull(controller.currentMainSlot) as? TextureView ?: return null
-        if (!surface.isAvailable || surface.width <= 0 || surface.height <= 0) return null
+        val surface = slotSurfaces.getOrNull(controller.currentMainSlot) ?: return null
         val srcWidth = surface.width
         val srcHeight = surface.height
+        if (srcWidth <= 0 || srcHeight <= 0) return null
         val start = android.os.SystemClock.uptimeMillis()
         val frameWidth = (srcWidth / tuning.freezeFrameDivisor).coerceAtLeast(1)
         val frameHeight = (srcHeight / tuning.freezeFrameDivisor).coerceAtLeast(1)
@@ -474,7 +508,36 @@ fun FeedScreen(
         val frame = withTimeoutOrNull(150L) {
             withContext(Dispatchers.Default) {
                 runCatching {
-                    val bitmap = surface.getBitmap(frameWidth, frameHeight) ?: return@runCatching null
+                    val bitmap = when (surface) {
+                        is TextureView -> {
+                            if (!surface.isAvailable) return@runCatching null
+                            surface.getBitmap(frameWidth, frameHeight) ?: return@runCatching null
+                        }
+                        is SurfaceView -> {
+                            val sv: SurfaceView = surface
+                            val copyHandler: Handler = pixelCopyHandler.second
+                            val dst = Bitmap.createBitmap(frameWidth, frameHeight, Bitmap.Config.ARGB_8888)
+                            // PixelCopy.request(SurfaceView) 从主线程发起（非阻塞），回调落在后台 HandlerThread
+                            val result = withContext(Dispatchers.Main) {
+                                suspendCoroutine<Int> { cont ->
+                                    val listener = PixelCopy.OnPixelCopyFinishedListener { code ->
+                                        cont.resume(code)
+                                    }
+                                    try {
+                                        PixelCopy.request(sv, dst, listener, copyHandler)
+                                    } catch (_: Throwable) {
+                                        cont.resume(PixelCopy.ERROR_UNKNOWN)
+                                    }
+                                }
+                            }
+                            if (result != PixelCopy.SUCCESS) {
+                                dst.recycle()
+                                return@runCatching null
+                            }
+                            dst
+                        }
+                        else -> return@runCatching null
+                    }
                     // 视频层尚未就绪 / 刚切页时可能返回全黑位图：
                     // 抽样检测整体亮度，全黑就当作抓帧失败，改用已预取的降采样封面兜底，避免黑底
                     var luminance = 0L
@@ -499,7 +562,7 @@ fun FeedScreen(
         }
         Log.d(
             TAG_PERF,
-            "captureFrame ok=${frame != null} kind=TextureView " +
+            "captureFrame ok=${frame != null} kind=${surface.javaClass.simpleName} " +
                 "size=${frameWidth}x${frameHeight} costMs=${android.os.SystemClock.uptimeMillis() - start} " +
                 "tier=${tuning.tier.label} thread=Default"
         )
@@ -2358,13 +2421,83 @@ fun FeedScreen(
         // 中高端 5 个槽位 = 主播放 + 预览 + 保留 + 2 个来源待命；来源待命槽位常驻渲染其它两张
         // 来源卡片的真实视频首帧，横拖 / 切源时随轨道 1:1 滑入，不再用静态封面或冻结帧凑数。
         if (!pipMode) {
+            // M-3 落地：视频画面由原生舞台承载（SurfaceView 直通合成，在 Compose 内容之下），
+            // 轨道数学由帧循环同步到 View 属性；本层只保留占位 / 冻结帧等 Compose 覆盖物。
+            AndroidView(factory = { slotStage }, modifier = Modifier.fillMaxSize())
+            LaunchedEffect(slotStage) {
+                while (isActive) {
+                    withFrameNanos {
+                        // 与旧 graphicsLayer 完全一致的轨道数学，逐帧同步到原生 View（值不变时零写入）。
+                        // 注意：所有 Compose 状态都在本帧回调内读取，不在组合期读取（帧预算约束）。
+                        val mainSlotNow = mainSlot
+                        val previewSlotIndex = controller.currentPreviewSlot
+                        val reserveSlotIndex = controller.currentReserveSlot
+                        val offsetFraction = pagerState.currentPageOffsetFraction
+                        val enter = feedEnter.value
+                        val transitionActive = feedSwitching || enter > 0.001f ||
+                            sourceDragTarget != null || abs(sourceDragPx) > 0.5f
+                        val sheetFraction = sheetFractionState.value
+                        val mainReadyForLayer = firstFrameReady && controller.firstFrameRendered.value &&
+                            playbackVideoId == currentVideo?.id
+                        val mainLayerHasFrame = mainReadyForLayer ||
+                            currentVideo?.let { lastFrames[it.id] ?: firstFrames[it.id] } != null ||
+                            (previewVideo?.id == currentVideo?.id && previewFirstFrame &&
+                                controller.previewVideoId == currentVideo?.id)
+                        val previewLayerReady = previewVideo != null && previewFirstFrame &&
+                            controller.previewVideoId == previewVideo?.id
+                        val frameH = slotStage.height.coerceAtLeast(1).toFloat()
+                        for (slot in 0 until controller.slotCount) {
+                            val isMainRole = slot == mainSlotNow
+                            val isPreviewRole = !isMainRole && slot == previewSlotIndex
+                            val isReserveRole = !isMainRole && slot == reserveSlotIndex
+                            val isStandbyRole = !isMainRole && !isPreviewRole && !isReserveRole
+                            val standbySource = if (isStandbyRole && customFeed == null) {
+                                sourceSlotMap.entries.firstOrNull { it.value == slot }?.key
+                            } else null
+                            val standbyFirstFrame = slotFrames.getOrElse(slot) { false }
+                            val slotReady = when {
+                                isMainRole -> mainReadyForLayer
+                                isPreviewRole -> previewLayerReady
+                                isStandbyRole -> standbyFirstFrame && standbySource != null
+                                else -> false
+                            }
+                            val tx = when {
+                                isStandbyRole && standbySource != null ->
+                                    sourceLayerOffsetX(standbySource, slotStage.width.toFloat())
+                                else -> feedDir * enter * slotStage.width + sourceDragPx
+                            }
+                            val ty = when {
+                                isMainRole -> -offsetFraction * frameH
+                                isPreviewRole ->
+                                    (previewPage - currentPage - offsetFraction) * frameH
+                                else -> 0f
+                            }
+                            val alpha = when {
+                                isMainRole -> 1f
+                                isPreviewRole && slotReady -> 1f
+                                isStandbyRole && slotReady && transitionActive -> 1f
+                                else -> 0f
+                            }
+                            val sheetLift = if (isMainRole && (sheetFraction > 0.001f || sheetDragPx > 0f)) {
+                                (frameH * commentLayout.videoLiftFraction * sheetFraction + sheetDragPx)
+                                    .coerceAtMost(0f)
+                            } else 0f
+                            slotStage.applyTransform(
+                                slot = slot,
+                                translationX = tx,
+                                translationY = ty,
+                                alpha = alpha,
+                                backingOpaque = !isMainRole || mainLayerHasFrame,
+                                scale = if (isMainRole) zoom else 1f,
+                                sheetLift = sheetLift
+                            )
+                        }
+                    }
+                }
+            }
             // 新页是否已有可展示画面（主槽位首帧就绪 / 有冻结帧或首帧级占位 / 预览槽位已接管）
             val mainReadyForLayer = firstFrameReady && controller.firstFrameRendered.value &&
                 playbackVideoId == currentVideo?.id
-            val mainLayerHasFrame = mainReadyForLayer ||
-                currentVideo?.let { lastFrames[it.id] ?: firstFrames[it.id] } != null ||
-                (previewVideo?.id == currentVideo?.id && previewFirstFrame &&
-                    controller.previewVideoId == currentVideo?.id)
             val previewLayerReady = previewVideo != null && previewFirstFrame &&
                 controller.previewVideoId == previewVideo?.id
             // 角色换算（读取 mainSlot 状态后重新计算）：主播放 / 预览（下一张卡片）/ 保留（上一张主卡片）/ 来源待命
@@ -2434,10 +2567,7 @@ fun FeedScreen(
                                     }
                                 }
                             }
-                            // 主角色无画面时不铺黑底：透出下层旧页底图（切源过渡），有画面才恢复黑底
-                            .background(
-                                if (isMainRole && !mainLayerHasFrame) Color.Transparent else Color.Black
-                            )
+                            // 黑底已随 M-3 迁入原生舞台（SlotVideoStage backing）：本层只画占位 / 冻结帧等覆盖物
                     ) {
                         Box(
                             modifier = Modifier
@@ -2452,25 +2582,13 @@ fun FeedScreen(
                                     }
                                 }
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(width = slotFitW, height = slotFitH)
-                            ) {
-                                VideoPlayer(
-                                    player = controller.playerForSlot(slot),
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .graphicsLayer {
-                                            scaleX = if (isMainRole) zoom else 1f
-                                            scaleY = if (isMainRole) zoom else 1f
-                                            // 该槽位负责的视频首帧渲染前隐藏 TextureView 旧帧 / 黑帧，
-                                            // 由占位或下层旧页底图兜底
-                                            alpha = if (slotReady) 1f else 0f
-                                        },
-                                    onSurfaceView = { view -> slotSurfaces[slot] = view }
-                                )
-                                if (isMainRole && !mainReadyForLayer) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(width = slotFitW, height = slotFitH)
+                        ) {
+                            // 视频画面已由原生舞台（slotStage）承载；此处只剩主角色未就绪时的占位与冻结帧
+                            if (isMainRole && !mainReadyForLayer) {
                                     val resumeFrame = currentVideo?.let { lastFrames[it.id] ?: firstFrames[it.id] }
                                     if (resumeFrame != null) {
                                         Box(Modifier.fillMaxSize().background(Color.Black)) {
