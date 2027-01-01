@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -91,11 +92,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -3075,12 +3078,21 @@ fun FeedScreen(
                     // 右侧栏整体下移：最底部倍速按钮圆心与左下「弹幕 / 画质」胶囊中心同水平基线。
                     // 真机 1080×2400 实测原差约 71px ≈ h * 0.031（末组计数占位造成的抬高量）。
                     val railShift = h * 0.031f
+                    val railBackdropBlurPx = with(density) { 20.dp.toPx() }
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             // 层级高于展开简介的深色承托底，保证三连蓄力浮层不被遮住
                             .zIndex(1f)
-                            .graphicsLayer { alpha = 1f - sheetFractionState.value }
+                            .graphicsLayer {
+                                alpha = 1f - sheetFractionState.value
+                                // v0.35.4：精细调帧浮层激活时右侧栏同样虚化，避免透过半透明面板看到清晰计数
+                                renderEffect = if (fineActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    BlurEffect(railBackdropBlurPx, railBackdropBlurPx, TileMode.Clamp)
+                                } else {
+                                    null
+                                }
+                            }
                             .navigationBarsPadding()
                             .padding(end = sidePadding, bottom = contentBottom - railShift)
                             // 列宽固定为统一按钮直径：四个圆心与右上角搜索按钮圆心、
@@ -3338,10 +3350,20 @@ fun FeedScreen(
                     }
 
                     // 6. 左下作者与文案（抖音式直接压在画面上；点标题 / 简介唤出底部视频详情面板）
+                    val fineBackdropBlurPx = with(density) { 20.dp.toPx() }
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .graphicsLayer { alpha = 1f - sheetFractionState.value }
+                            .graphicsLayer {
+                                alpha = 1f - sheetFractionState.value
+                                // v0.35.4：精细调帧浮层激活时，底层文案做真实背景模糊（API 31+），
+                                // 上方深色半透明帧队列面板透出柔化后的内容，形成毛玻璃叠层效果
+                                renderEffect = if (fineActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    BlurEffect(fineBackdropBlurPx, fineBackdropBlurPx, TileMode.Clamp)
+                                } else {
+                                    null
+                                }
+                            }
                             .navigationBarsPadding()
                             .padding(
                                 start = sidePadding,
@@ -3604,6 +3626,8 @@ fun FeedScreen(
                     },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
+                        // 精细模式下帧队列面板置顶（高于右侧栏 1f / 浮层 2f；全屏手势层仍为 3f）
+                        .zIndex(if (fineActive) 2.7f else 0f)
                         .graphicsLayer { alpha = 1f - sheetFractionState.value }
                         .navigationBarsPadding()
                         // 与屏幕最下方留出一段区域（抖音式），避开系统手势区

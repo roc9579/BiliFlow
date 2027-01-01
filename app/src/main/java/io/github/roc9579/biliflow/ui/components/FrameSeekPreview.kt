@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -44,18 +45,18 @@ import kotlin.math.roundToInt
 /** 缩略图条每格代表的时间（毫秒）与理想格宽（实际格宽按屏宽均分铺满整行）。 */
 private const val StripStepMs = 1_000L
 private val StripTargetCellWidth = 48.dp
-private val StripMaxHeight = 52.dp
-private val StripMinHeight = 26.dp
+/** 胶片画布固定高度（v0.35.4）：横竖屏视频都用同一固定高度画布，帧在格内等比自适应 */
+private val StripCanvasHeight = 52.dp
 private const val StripMinCells = 5
 private const val StripMaxCells = 9
 
 /**
  * 进度条长按「精准调节」浮层（参考抖音/B 站帧级进度预览）：
- * - 中间：横向胶片缩略图条，**横向占满屏幕宽度**，当前时间居中，可左右拨动逐帧查看；
+ * - 中间：横向胶片缩略图条，**横向铺满屏幕、固定高度画布**，当前时间居中，可左右拨动逐帧查看；
  * - 下方：`mm:ss.SSS · 帧 N`。
  *
- * v0.35.3：胶片条按屏幕宽度自适应格数（奇数格均分整行宽度），横屏 / 竖屏视频都按原始宽高比
- * 完整显示在格内，比例不变形。
+ * v0.35.4：整块面板为深色半透明毛玻璃底（叠加在底部模糊的文案层之上）、铺满屏宽并置于最上层；
+ * 画布高度固定，横屏 / 竖屏视频的帧都在格内按原始宽高比等比居中自适应（不拉伸、不变形）。
  * 所有帧由 [FrameThumbnailLoader] 在后台按需解码并缓存，不打断主播放器。
  */
 @Composable
@@ -71,7 +72,7 @@ fun FrameSeekPreview(
     val safeDuration = durationMs.coerceAtLeast(0L)
     val safeCenter = centerMs.coerceIn(0L, safeDuration.coerceAtLeast(0L))
     val gridMs = (safeCenter / StripStepMs) * StripStepMs
-    val thumbHeightPx = with(density) { StripMaxHeight.roundToPx() }
+    val thumbHeightPx = with(density) { StripCanvasHeight.roundToPx() }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val widthDp = maxWidth
@@ -79,18 +80,6 @@ fun FrameSeekPreview(
         val rawCount = (widthDp / StripTargetCellWidth).toInt().coerceIn(StripMinCells, StripMaxCells)
         val cellCount = if (rawCount % 2 == 0) rawCount - 1 else rawCount
         val halfCells = (cellCount - 1) / 2
-        val cellWidthDp = widthDp / cellCount
-
-        // 按已解出的帧自适应胶片格高度：横屏贴合画幅（矮格），竖屏保持 52dp 高格
-        val sampleFrame = thumbs.values.firstOrNull()
-        val sampleAspect = if (sampleFrame != null && sampleFrame.height > 0) {
-            sampleFrame.width.toFloat() / sampleFrame.height.toFloat()
-        } else 0f
-        val cellHeight = if (sampleAspect > 1.05f) {
-            (cellWidthDp / sampleAspect).coerceIn(StripMinHeight, StripMaxHeight)
-        } else {
-            StripMaxHeight
-        }
 
         // 缩略图条：加载中心前后各 halfCells 格（1 秒/格），命中缓存直接显示
         LaunchedEffect(loader, gridMs, safeDuration, halfCells) {
@@ -113,21 +102,34 @@ fun FrameSeekPreview(
             }
         }
 
+        // 深色半透明毛玻璃面板：全屏宽、固定高度结构；下方文案列在精细模式时同步做真实模糊，
+        // 半透明底透出柔化的底层内容形成磨砂质感
+        val panelShape = RoundedCornerShape(16.dp)
+        val panelBrush = remember {
+            Brush.verticalGradient(
+                colorStops = arrayOf(
+                    0f to Color(0xB3141017),
+                    0.5f to Color(0xCC120E15),
+                    1f to Color(0xE00D0A10)
+                )
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color.Black.copy(alpha = 0.86f))
+                .clip(panelShape)
+                .background(panelBrush)
+                .border(1.dp, Color.White.copy(alpha = 0.10f), panelShape)
                 .padding(vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 横向胶片缩略图条：占满整行宽度，当前时间居中对齐
+            // 横向胶片缩略图条：占满整行宽度、固定画布高度，当前时间居中对齐
             Box(
                 modifier = Modifier
                     .padding(top = 6.dp)
                     .fillMaxWidth()
-                    .height(cellHeight)
-                    .background(Color.Black.copy(alpha = 0.72f))
+                    .height(StripCanvasHeight)
+                    .background(Color.Black.copy(alpha = 0.52f))
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val centerX = size.width / 2f
