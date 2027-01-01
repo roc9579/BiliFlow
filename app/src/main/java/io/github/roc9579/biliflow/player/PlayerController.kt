@@ -23,12 +23,14 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ScrubbingModeParameters
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import io.github.roc9579.biliflow.data.SettingsStore
 import io.github.roc9579.biliflow.data.model.PlayStreams
 import io.github.roc9579.biliflow.data.remote.BiliEndpoints
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +40,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -238,19 +242,45 @@ class PlayerController(
      */
     /** 每个槽位的角色化 LoadControl（主 / 辅助缓冲上限不同），角色互换只切换 mainRole 标记 */
     private val slotLoadControls: Array<SlotLoadControl> = Array(SLOT_COUNT) { SlotLoadControl(tuning) }
-    private val slotPlayers: Array<ExoPlayer> = Array(SLOT_COUNT) { index ->
-        ExoPlayer.Builder(appContext)
-            .setLoadControl(slotLoadControls[index].apply { mainRole = index == 0 })
-            // 关闭平台诊断（MediaMetricsListener）：每次换源 / setMediaSource 都会在主线程跑一遍
-            // timeline 会话分析（实测可占数十 ms 主线程），对播放体验无收益
-            .setUsePlatformDiagnostics(false)
-            .build()
-            .apply {
+
+    /**
+     * 固定物理播放器槽位（v0.30.1 / P0-5）：在后台线程一次性构造 5 个 ExoPlayer，
+     * 但**不**调用 `Builder.setLooper`——applicationLooper 仍是主线程，所有 player API
+     * 的线程亲缘性与 MediaSession 绑定完全不变；只把构造期（解码器列表 / 线程 / 缓存初始化）
+     * 从 Koin 单例解析的主线程路径移走。首次访问若后台尚未完成会短暂等待，
+     * 而 Application.onCreate 已提前后台预热，正常进入 Feed 时早已就绪。
+     */
+    private val slotPlayersInit = CompletableDeferred<Array<ExoPlayer>>()
+    @Volatile
+    private var slotSetupDone = false
+
+    /** 主线程设置 repeatMode / volume / 监听器（幂等；ExoPlayer 的 applicationLooper 仍是主线程） */
+    private fun applySlotSetup(players: Array<ExoPlayer>) {
+        if (slotSetupDone) return
+        slotSetupDone = true
+        for (index in 0 until SLOT_COUNT) {
+            players[index].apply {
                 repeatMode = Player.REPEAT_MODE_OFF
+                // P2-4 帧率匹配：120Hz 屏播 30fps 源时避免无缝切换失败带来的重复帧抖动
+                setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
                 // 初始槽位 0 为主播放（出声），其余为静音待命；角色互换时同步切换 volume
                 volume = if (index == 0) 1f else 0f
             }
+            players[index].addListener(slotListeners[index])
+        }
     }
+
+    private val slotPlayers: Array<ExoPlayer>
+        get() {
+            val players = if (slotPlayersInit.isCompleted) slotPlayersInit.getCompleted()
+            else runBlocking { slotPlayersInit.await() }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                applySlotSetup(players)
+            } else {
+                android.os.Handler(android.os.Looper.getMainLooper()).post { applySlotSetup(players) }
+            }
+            return players
+        }
 
     /** 角色互换后刷新各槽位 LoadControl 角色标记：只有当前主槽位享受主缓冲上限 */
     private fun refreshSlotLoadRoles() {
@@ -459,18 +489,32 @@ class PlayerController(
     private val slotListeners: Array<Player.Listener> = Array(SLOT_COUNT) { slot -> SlotListener(slot) }
 
     init {
-        // 共享磁盘缓存在后台线程提前初始化（建目录 + SQLite），避免首次 loadStreams 在主线程做磁盘 IO
-        scope.launch(Dispatchers.IO) { runCatching { mediaCache } }
-        for (slot in 0 until SLOT_COUNT) slotPlayers[slot].addListener(slotListeners[slot])
+        // 共享磁盘缓存 + 5 个槽位播放器一起在后台线程构造，避免首次进入 FeedScreen 的主线程长任务
+        scope.launch(Dispatchers.IO) {
+            val started = SystemClock.elapsedRealtime()
+            runCatching { mediaCache }
+            val players = Array(SLOT_COUNT) { index ->
+                ExoPlayer.Builder(appContext)
+                    .setLoadControl(slotLoadControls[index].apply { mainRole = index == 0 })
+                    // 关闭平台诊断（MediaMetricsListener）：每次换源 / setMediaSource 都会在主线程跑一遍
+                    // timeline 会话分析（实测可占数十 ms 主线程），对播放体验无收益
+                    .setUsePlatformDiagnostics(false)
+                    .build()
+            }
+            // 不在后台等待主线程：直接放行 getter，主线程属性设置由 getter 幂等补做，避免 runBlocking 死锁
+            slotPlayersInit.complete(players)
+            Log.d(
+                TAG,
+                "players built on ${Thread.currentThread().name} cost=${SystemClock.elapsedRealtime() - started}ms " +
+                    "active=${activePlayerCount()} mainSlot=0 previewSlots=${tuning.previewSlots} slots=$SLOT_COUNT " +
+                    "preload=0 limit=${tuning.maxActivePlayers} " +
+                    "tier=${tuning.tier.label} memClass=${tuning.memoryClassMb}MB lowRam=${tuning.lowRamDevice} " +
+                    "preloadSlots=${tuning.preloadSlots} coverH=${tuning.coverTargetHeightPx}px " +
+                    "freezeDiv=${tuning.freezeFrameDivisor} codecs=${tuning.maxCodecInstances} " +
+                    "refresh=${tuning.refreshHz}Hz surfaceView=${tuning.surfaceViewEnabled}"
+            )
+        }
         startTicker()
-        Log.d(
-            TAG,
-            "players active=${activePlayerCount()} mainSlot=0 previewSlots=${tuning.previewSlots} slots=$SLOT_COUNT " +
-                "preload=0 limit=${tuning.maxActivePlayers} " +
-                "tier=${tuning.tier.label} memClass=${tuning.memoryClassMb}MB lowRam=${tuning.lowRamDevice} " +
-                "preloadSlots=${tuning.preloadSlots} coverH=${tuning.coverTargetHeightPx}px " +
-                "freezeDiv=${tuning.freezeFrameDivisor}"
-        )
     }
 
     /** 当前有媒体源的 ExoPlayer 总数（全部槽位 + 未释放的预载实例）；应始终 ≤ [PlaybackTuning.maxActivePlayers]。 */
@@ -890,6 +934,28 @@ class PlayerController(
         val duration = player.duration.coerceAtLeast(0L)
         player.seekTo(positionMs.coerceIn(0L, duration))
         syncProgress()
+    }
+
+    /**
+     * P2-1 进度条拖动加速：长按 / 精细拖动期间开启 Media3 1.11 的 scrubbing mode
+     * （禁用音轨、放宽关键帧容差、提高 codec 运行频率），让逐帧 seek 跟手；松手关闭并精确 seek。
+     */
+    fun setScrubbingMode(enabled: Boolean) {
+        runCatching {
+            val p = player
+            if (enabled) {
+                p.setScrubbingModeParameters(
+                    ScrubbingModeParameters.Builder()
+                        .setDisabledTrackTypes(setOf(C.TRACK_TYPE_AUDIO))
+                        .setFractionalSeekTolerance(0.05, 0.05)
+                        .setShouldIncreaseCodecOperatingRate(true)
+                        .build()
+                )
+                p.setScrubbingModeEnabled(true)
+            } else if (p.isScrubbingModeEnabled) {
+                p.setScrubbingModeEnabled(false)
+            }
+        }
     }
 
     /**

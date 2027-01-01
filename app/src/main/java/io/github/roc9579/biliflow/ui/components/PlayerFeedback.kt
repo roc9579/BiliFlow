@@ -1,5 +1,6 @@
 package io.github.roc9579.biliflow.ui.components
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -7,6 +8,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -14,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -31,6 +36,9 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Size
 import io.github.roc9579.biliflow.data.model.VideoItem
+import io.github.roc9579.biliflow.ui.theme.BiliFlowTokens
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import io.github.roc9579.biliflow.player.DeviceTuning
 import io.github.roc9579.biliflow.player.PlaybackTuning
 
@@ -142,5 +150,47 @@ fun VideoPlaceholder(
         }
         // 无封面时只保留深色渐变底色：不再画「圆圈 + 字母 B」兜底，
         // 避免启动时三点加载动画背后透出一个静态 B 图标
+    }
+}
+
+/**
+ * P2-6 双击爆心微交互（抖音质感）：总时长 240ms，全部走 graphicsLayer 缩放 / 透明度 / 旋转，
+ * 不触发布局、不创建离屏层；[trigger] 变化才启动一次，不影响视频播放与评论面板打开语义。
+ */
+@Composable
+fun LikeBurst(trigger: Long, modifier: Modifier = Modifier) {
+    if (trigger <= 0L) return
+    val scale = remember { Animatable(0.4f) }
+    val alphaAnim = remember { Animatable(0f) }
+    val rotation = remember { Animatable(-14f) }
+    LaunchedEffect(trigger) {
+        scale.snapTo(0.4f)
+        alphaAnim.snapTo(0f)
+        rotation.snapTo(-14f)
+        launch {
+            scale.animateTo(1.18f, tween(130, easing = FastOutSlowInEasing))
+            scale.animateTo(1.0f, tween(80))
+        }
+        launch {
+            alphaAnim.animateTo(1f, tween(55))
+            delay(95)
+            alphaAnim.animateTo(0f, tween(90))
+        }
+        launch { rotation.animateTo(8f, tween(220)) }
+    }
+    Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Icon(
+            imageVector = Icons.Filled.Favorite,
+            contentDescription = null,
+            tint = BiliFlowTokens.BiliPink,
+            modifier = Modifier
+                .size(96.dp)
+                .graphicsLayer {
+                    scaleX = scale.value
+                    scaleY = scale.value
+                    alpha = alphaAnim.value
+                    rotationZ = rotation.value
+                }
+        )
     }
 }

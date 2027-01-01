@@ -111,6 +111,18 @@ class PlaybackTuningTest {
     }
 
     @Test
+    fun `hardware codec and refresh rate cap tier conservatively`() {
+        // P2-3：5 槽位 + 1 预载路需要 ≥6 路硬件实例；不足时降级
+        assertEquals(DeviceTier.LOW, DeviceTuning.capTierByHardware(DeviceTier.HIGH, 3, 60, 512))
+        assertEquals(DeviceTier.MID, DeviceTuning.capTierByHardware(DeviceTier.HIGH, 5, 60, 512))
+        assertEquals(DeviceTier.HIGH, DeviceTuning.capTierByHardware(DeviceTier.HIGH, 8, 120, 512))
+        // 120Hz 屏 + 堆 ≤384MB 不硬撑 HIGH
+        assertEquals(DeviceTier.MID, DeviceTuning.capTierByHardware(DeviceTier.HIGH, 8, 120, 384))
+        // 已在中端的设备不会被 120Hz 降到低端
+        assertEquals(DeviceTier.MID, DeviceTuning.capTierByHardware(DeviceTier.MID, 8, 120, 256))
+    }
+
+    @Test
     fun `cover request size keeps 16_9 aspect and minimum height`() {
         val low = DeviceTuning.buildTuning(DeviceTier.LOW, 128, true, 720)
         // 720/5 = 144 → 最小高度 240

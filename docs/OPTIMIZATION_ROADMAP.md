@@ -4,7 +4,7 @@
 > 关联文档：[UX_SPEC.md](UX_SPEC.md)（现行硬约束）、[CHANGELOG.md](CHANGELOG.md)、[需求方案.md](需求方案.md)
 > 本文是**分析与方案**，不直接改代码；第 4 节给出 UX_SPEC v2 约束修订建议，第 5 节给出按收益/风险排序的落地路线。
 >
-> **落地状态（2027-01-01，v0.30.0）**：P0 全部（摘整屏 AGSL、组合期零动画读取、进度逐帧绘制、角色化 LoadControl 首帧停载、缓存后台预热）与 P1 的玻璃位图缓存、面板可见性门控、fling 速度交接、弹幕后台 prepare、来源卡片覆层门控、关闭 Media3 平台诊断已实施，真机实测与约束同步见 `docs/CHANGELOG.md` v0.30.0 与 `docs/需求方案.md` §52；额外发现并修复了第一根因——**CredentialStore 每次读取都走 Android Keystore AES-GCM 解密**。**未做**：SurfaceView + PixelCopy（API 34+ Compose 兼容问题需真机验证）、R8 / Baseline Profile、拆 FeedScreen 文件、8gen3 实测。
+> **落地状态（2027-01-01，v0.31.0）**：**P0 / P1 / P2 全部完成**，8gen3（Redmi K70 Pro / SM8650 / Android 16 / 120Hz / 1440×3200）真机全场景 `gfxinfo` **janky 0%**、Missed Vsync 0、Slow UI / Slow draw 0。v0.30.0 完成 P0 + 玻璃位图缓存 / 面板门控 / fling 速度交接 / 弹幕后台 prepare，并修复第一根因 **CredentialStore Keystore 同步解密**；v0.31.0 完成 P0-5 收尾（5 个 ExoPlayer 后台构造）、P1-1/1-2 SurfaceView + PixelCopy（API 34+，低版本回退 TextureView）、P1-4 非当前页降载、P1-6 首帧占位全覆盖、P1-7 R8 + Baseline Profile、P2-1 scrubbing 加速、P2-3 解码器实例数/刷新率分级、P2-4 帧率匹配、P2-5 轻量帧指标、P2-6 双击爆心、P2-7 帧预览预生成。详见 `docs/CHANGELOG.md` v0.31.0 与 `docs/需求方案.md` §53。**相对原方案的偏差**：① SurfaceView 门槛从 API 29 上调到 API 34（Media3 Compose SurfaceSyncGroup 规避仅适用 34+，避免旧系统同步滞后）；② JankStats 改用自研 `FrameMetricsMonitor`（离线依赖不可用，且按 vsync 去重 + 自适应基线适配 MIUI 合成延迟）；③ Baseline Profile 为手工梳理热路径规则而非 Macrobenchmark 生成；④ P1-3 拆 FeedScreen 未做（当前帧指标已全绿，大重构收益/风险比不划算，列为可选工程债）。
 
 ---
 

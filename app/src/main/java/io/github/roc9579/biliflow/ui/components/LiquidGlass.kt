@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -44,6 +45,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.roc9579.biliflow.ui.theme.BiliFlowTokens
+
+/** 非当前页降载（P1-4）：相邻页的玻璃控件只画单层渐变底，不分配高光装饰位图。 */
+val LocalGlassReduced = staticCompositionLocalOf { false }
 
 /**
  * 苹果风格 Liquid Glass 表面（v0.30.0 帧预算改造版）：
@@ -135,11 +139,13 @@ fun LiquidGlassSurface(
         else -> Modifier
     }
     val density = LocalDensity.current
+    val reduced = LocalGlassReduced.current
     // 玻璃装饰位图按「实际尺寸 + 颜色状态」缓存（v0.30.0）：drawWithCache 的 block 每次重组都是新 lambda，
     // 会把缓存冲掉并在每帧重建位图；改为 remember 以尺寸 / 高亮 / 颜色为 key，重组与滚动都不再重建。
+    // 非当前页（reduced=true）连位图都不分配，直接画单层渐变底。
     var glassSize by remember { mutableStateOf(IntSize.Zero) }
-    val decoration = remember(glassSize, shape, glassBrush, rimBrush) {
-        if (glassSize.width > 0 && glassSize.height > 0) {
+    val decoration = remember(glassSize, shape, glassBrush, rimBrush, reduced) {
+        if (!reduced && glassSize.width > 0 && glassSize.height > 0) {
             val cornerPx = shape.topStart.toPx(
                 Size(glassSize.width.toFloat(), glassSize.height.toFloat()),
                 density
@@ -167,8 +173,15 @@ fun LiquidGlassSurface(
             .then(clickModifier)
             .then(boundsModifier)
             .onSizeChanged { glassSize = it }
-            // 绘制阶段只有一次 drawImage（位图由 remember 缓存，不在 draw 里重建）
-            .drawBehind { decoration?.let { drawImage(it) } }
+            // 绘制阶段只有一次 drawImage（位图由 remember 缓存，不在 draw 里重建）；
+            // reduced 模式直接画单层圆角渐变，省掉位图分配与上传
+            .drawBehind {
+                if (reduced) {
+                    drawRoundRect(glassBrush, cornerRadius = CornerRadius(shape.topStart.toPx(size, this)))
+                } else {
+                    decoration?.let { drawImage(it) }
+                }
+            }
             .padding(contentPadding),
         contentAlignment = Alignment.Center
     ) {

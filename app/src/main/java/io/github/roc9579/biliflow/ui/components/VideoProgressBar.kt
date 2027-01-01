@@ -73,7 +73,9 @@ import androidx.core.graphics.drawable.toBitmap
 import io.github.roc9579.biliflow.R
 import io.github.roc9579.biliflow.player.PlaybackProgress
 import io.github.roc9579.biliflow.ui.theme.BiliFlowTokens
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -115,6 +117,8 @@ fun VideoProgressBar(
     onFinePreviewChange: (Boolean) -> Unit = {},
     /** 长按精细拖动时实时预览位置：让播放器暂停并 seek 到该帧，画面跟手变化 */
     onFinePreviewPosition: (Long) -> Unit = {},
+    /** 进入 / 退出拖动（含精细模式）：供播放器开启 / 关闭 scrubbing mode 加速 seek */
+    onScrubbingChange: (Boolean) -> Unit = {},
     horizontalPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
@@ -154,10 +158,28 @@ fun VideoProgressBar(
     val frameLoader = remember(videoUrl) {
         videoUrl?.takeIf { it.isNotBlank() }?.let { FrameThumbnailLoader(it) }
     }
-    DisposableEffect(frameLoader) {
+    val density = LocalDensity.current
+    DisposableEffect(frameLoader, playing, density) {
         frameLoader?.warmUp()
+        // P2-7 帧级预览预生成：播放稳定 4s 后低优先级预取当前时间点 ±2s 的 5 格缩略图，
+        // 长按胶片条时直接命中 LruCache；切视频 / 暂停 / 离开页面立即取消，不与起播抢带宽
+        var preJob: kotlinx.coroutines.Job? = null
+        if (playing && frameLoader != null) {
+            val loader = frameLoader
+            val heightPx = with(density) { 52.dp.roundToPx() }
+            preJob = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                delay(4_000L)
+                val center = progressProvider?.invoke()?.positionMs ?: 0L
+                for (offset in longArrayOf(-2_000L, -1_000L, 0L, 1_000L, 2_000L)) {
+                    runCatching { loader.frameAt((center + offset).coerceAtLeast(0L), heightPx, exact = false) }
+                }
+            }
+        }
         // 异步释放：onDispose 在组合阶段运行于主线程，MediaMetadataRetriever.release() 同步调用会卡 UI
-        onDispose { frameLoader?.releaseAsync() }
+        onDispose {
+            preJob?.cancel()
+            frameLoader?.releaseAsync()
+        }
     }
 
     val context = LocalContext.current
@@ -181,6 +203,7 @@ fun VideoProgressBar(
     val latestDuration by rememberUpdatedState(durationMs)
     val latestOnSeek by rememberUpdatedState(onSeek)
     val latestOnFineChange by rememberUpdatedState(onFinePreviewChange)
+    val latestOnScrubbingChange by rememberUpdatedState(onScrubbingChange)
     val latestOnFinePosition by rememberUpdatedState(onFinePreviewPosition)
     val latestProvider by rememberUpdatedState(progressProvider)
 
@@ -251,6 +274,7 @@ fun VideoProgressBar(
                                     down.consume()
                                     dragging = true
                                     fineMode = false
+                                    latestOnScrubbingChange(true)
                                     dragFraction = fractionAt(down.position.x)
                                     var finished = false
                                     var longPressArmed = true
@@ -317,6 +341,7 @@ fun VideoProgressBar(
                                     dragging = false
                                     fineMode = false
                                     if (wasFine) latestOnFineChange(false)
+                                    latestOnScrubbingChange(false)
                                 }
                             },
                         contentAlignment = Alignment.CenterStart

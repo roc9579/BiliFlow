@@ -27,6 +27,8 @@
 5. 手势阈值与状态迁移写成**不依赖 Compose 的纯 Kotlin 类**，便于单测。
 6. `VerticalPager` 设置 `beyondBoundsPageCount = 1`，并预取下一页 `playUrl`。
 7. `onDestroy` 是 Player 与 MediaSession 的唯一释放点，避免解码器泄漏。
+9. **v0.31.0 渲染 / 构建约束**：① API 34+ 视频层使用 SurfaceView（HWC 直通）+ Media3 Compose SurfaceSyncGroup 规避，抓帧走 PixelCopy（API<34 回退 TextureView），同时渲染路数 ≤2；② release 必须开启 R8 + 资源压缩并随包携带 `baseline-prof.txt`（`profileinstaller` 安装生效）；③ 非当前页通过 `LocalGlassReduced` 只画单层渐变底，不分配高光装饰位图；④ 解码器并发实例数 < 6 或 120Hz + 堆 ≤384MB 时自动降级档位（用户 override 优先）；⑤ 主槽位启用 `VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS`，进度条拖动启用 Media3 scrubbing mode；⑥ 微交互 ≤250ms 且只走 `graphicsLayer`。
+
 8. **帧预算与主线程禁令（v0.30.0 新增）**：① 禁用整屏 `RenderEffect` / `Modifier.blur` / 整屏 `CompositingStrategy.Offscreen`；`GlassRefractionShader` 自 v0.30.0 弃用，不得再挂到视频层或任何全屏图层；② 禁止在组合期或主线程同步访问 Android Keystore、磁盘或同步 binder（凭据统一走 `CredentialStore` 内存缓存 + 后台线程预热）；③ 重型浮层（`VideoSheet` / `DrawerSheet` / `LibraryScreen` 等）只在可见或退场动画期间入组合，隐藏后延迟卸载，禁止无条件参与根重组；④ 视频之上的玻璃控件使用按尺寸 / 高亮缓存的预渲染位图（单次 `drawImage`），不叠加 elevation 投影；⑤ 进度条只在自身绘制阶段读取 `controller.progress.value`，播放中使用 `withFrameNanos` 帧时钟逐帧重绘，组合期不得订阅进度 StateFlow。
 
 > **落地说明（v0.29.0，取代 v0.19.0 的单实例说明与 v0.27.0 三槽位说明）**：中高端 5 个固定 `ExoPlayer` 槽位（主 / 预览 / 保留 / 2 来源待命）由 App 级单例 `PlayerController` 持有，`player` / `previewPlayer` 是按角色索引计算的只读属性；`PlaybackService`（`MediaSessionService`）监听 `controller.mainSlot`，角色互换后把媒体会话改绑到新的主播放器（只重建会话、绝不重建播放器）。中端 / 高端 `previewSlots = 2`、`standbySlots = 2`（`maxActivePlayers` = MID 6 / HIGH 6，HIGH 档预载 1 路：5 路常驻槽位已占满解码器，2 路预载会挤慢预览与动画），低端均为 0（只用主槽位，行为与旧的单播放器一致）。另有按设备分级懒创建的无 Surface 静音预载播放器只负责把后续视频开头写入共享磁盘缓存（见 §3）；启动预取还会把其它来源首条开头字节预热进同一磁盘缓存并解码到两个来源待命槽位（不新建播放器，且在主播放首帧渲染完成后错峰串行加载），切源时直接角色互换；互换只允许升级 `STATE_READY` 且已出首帧的槽位，URL 过期导致待命槽位不可用时在原槽位重载（`reloadStandby`）后就绪即互换，不走主槽位全量重载。

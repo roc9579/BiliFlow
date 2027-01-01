@@ -2,6 +2,7 @@ package io.github.roc9579.biliflow.player
 
 import android.app.ActivityManager
 import android.content.Context
+import kotlin.math.roundToInt
 
 /** 设备播放分级：只影响预载强度、抓帧分辨率与封面占位尺寸，不改变任何交互语义。 */
 enum class DeviceTier(val label: String) {
@@ -71,7 +72,13 @@ data class PlaybackTuning(
     /** 柔和占位是否启用全屏 RenderEffect 模糊（低 / 中端关闭，用低分辨率封面自然虚化替代）。 */
     val softBlurEnabled: Boolean,
     /** 一次最多预取多少张封面进 Coil 内存缓存。 */
-    val prefetchCoverLimit: Int
+    val prefetchCoverLimit: Int,
+    /** P2-3：硬件视频解码器最大并发实例数（MediaCodecList.getMaxSupportedInstances）。 */
+    val maxCodecInstances: Int = 8,
+    /** P2-3：屏幕刷新率（Hz），高刷屏对同一帧耗时更敏感。 */
+    val refreshHz: Int = 60,
+    /** P1-1：当前系统是否启用 SurfaceView 直通合成（API 34+）。 */
+    val surfaceViewEnabled: Boolean = false
 ) {
     /** 设备分级允许同时存在的 ExoPlayer 总数上限：主槽位 + 预览 / 保留 + 来源待命槽位 + 预载路。 */
     val maxActivePlayers: Int get() = 1 + previewSlots + standbySlots + preloadSlots
@@ -98,12 +105,71 @@ object DeviceTuning {
             (info.totalMem / (1024L * 1024L)).toInt()
         }.getOrDefault(0)
         val screenH = context.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val refreshHz = runCatching {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+            @Suppress("DEPRECATION")
+            (wm?.defaultDisplay?.refreshRate ?: 60f).roundToInt().coerceIn(30, 240)
+        }.getOrDefault(60)
+        val maxCodecInstances = hardwareVideoCodecInstances()
+        val systemTier = capTierByHardware(
+            selectTier(memoryClass, lowRam, totalMemMb),
+            maxCodecInstances,
+            refreshHz,
+            memoryClass
+        )
+        val tier = when (override) {
+            1 -> DeviceTier.LOW
+            2 -> DeviceTier.MID
+            3 -> DeviceTier.HIGH
+            else -> systemTier
+        }
         return buildTuning(
-            tier = selectTier(memoryClass, lowRam, totalMemMb, override),
+            tier = tier,
             memoryClassMb = memoryClass,
             lowRamDevice = lowRam,
-            screenHeightPx = screenH
+            screenHeightPx = screenH,
+            maxCodecInstances = maxCodecInstances,
+            refreshHz = refreshHz,
+            surfaceViewEnabled = android.os.Build.VERSION.SDK_INT >= 34
         )
+    }
+
+    /** 查询硬件视频解码器最大并发实例数；取最小的那个（最保守），异常时回退 8。 */
+    private fun hardwareVideoCodecInstances(): Int {
+        if (android.os.Build.VERSION.SDK_INT < 23) return 8
+        return runCatching {
+            val infos = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+            val limits = infos.filter { info ->
+                !info.isEncoder &&
+                    !info.isSoftwareOnly &&
+                    info.supportedTypes.any { it.startsWith("video/") }
+            }.flatMap { info ->
+                info.supportedTypes.filter { it.startsWith("video/") }.mapNotNull { type ->
+                    if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        runCatching { info.getCapabilitiesForType(type)?.maxSupportedInstances }.getOrNull()
+                    } else null
+                }
+            }.filter { it > 0 }
+            (limits.minOrNull() ?: 8).coerceIn(1, 32)
+        }.getOrDefault(8)
+    }
+
+    /**
+     * P2-3 纯函数：按解码器实例数与高刷屏对内存档位做保守封顶（用户 override 优先，不受此影响）。
+     * 5 固定槽位 + 1 预载路需要至少 6 路硬件实例；不足 6 路时压到 MID（减少待命槽位），
+     * 不足 4 路时压到 LOW；120Hz 屏 + 堆 ≤384MB 也压到 MID，避免高刷帧预算被并发解码打穿。
+     */
+    internal fun capTierByHardware(
+        baseTier: DeviceTier,
+        maxCodecInstances: Int,
+        refreshHz: Int,
+        memoryClassMb: Int
+    ): DeviceTier {
+        if (maxCodecInstances < 4) return DeviceTier.LOW
+        if (maxCodecInstances < 6 || (refreshHz >= 120 && memoryClassMb <= 384)) {
+            return if (baseTier == DeviceTier.HIGH) DeviceTier.MID else baseTier
+        }
+        return baseTier
     }
 
     /**
@@ -134,7 +200,10 @@ object DeviceTuning {
         tier: DeviceTier,
         memoryClassMb: Int,
         lowRamDevice: Boolean,
-        screenHeightPx: Int
+        screenHeightPx: Int,
+        maxCodecInstances: Int = 8,
+        refreshHz: Int = 60,
+        surfaceViewEnabled: Boolean = false
     ): PlaybackTuning {
         val screenH = screenHeightPx.coerceAtLeast(1)
         return when (tier) {
@@ -163,7 +232,10 @@ object DeviceTuning {
                 maxFreezeFrames = 4,
                 coverTargetHeightPx = (screenH / 5).coerceAtLeast(240),
                 softBlurEnabled = false,
-                prefetchCoverLimit = 2
+                prefetchCoverLimit = 2,
+                maxCodecInstances = maxCodecInstances,
+                refreshHz = refreshHz,
+                surfaceViewEnabled = surfaceViewEnabled
             )
             DeviceTier.MID -> PlaybackTuning(
                 tier = tier,
@@ -188,7 +260,10 @@ object DeviceTuning {
                 maxFreezeFrames = 6,
                 coverTargetHeightPx = (screenH / 3.5f).toInt().coerceAtLeast(240),
                 softBlurEnabled = false,
-                prefetchCoverLimit = 3
+                prefetchCoverLimit = 3,
+                maxCodecInstances = maxCodecInstances,
+                refreshHz = refreshHz,
+                surfaceViewEnabled = surfaceViewEnabled
             )
             DeviceTier.HIGH -> PlaybackTuning(
                 tier = tier,
@@ -215,7 +290,10 @@ object DeviceTuning {
                 maxFreezeFrames = 8,
                 coverTargetHeightPx = (screenH / 2.5f).toInt().coerceAtLeast(240),
                 softBlurEnabled = true,
-                prefetchCoverLimit = 4
+                prefetchCoverLimit = 4,
+                maxCodecInstances = maxCodecInstances,
+                refreshHz = refreshHz,
+                surfaceViewEnabled = surfaceViewEnabled
             )
         }
     }

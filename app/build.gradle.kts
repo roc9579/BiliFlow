@@ -17,8 +17,8 @@ android {
         applicationId = "io.github.roc9579.biliflow"
         minSdk = 26
         targetSdk = 36
-        versionCode = 47
-        versionName = "0.30.0"
+        versionCode = 48
+        versionName = "0.31.0"
     }
 
     // 发布签名密钥优先从 local.properties 读取（本机开发构建与 CI 同签名，该文件不入库）；
@@ -47,7 +47,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // P1-7：R8 代码压缩 + 资源压缩，减少首屏 DEX 加载 / 解释执行与 APK 体积
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             val localProps = Properties().apply {
                 val f = rootProject.file("local.properties")
@@ -85,6 +87,8 @@ dependencies {
     androidTestImplementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.16.0")
+    // P1-7：发布安装时应用 Baseline Profile（首屏 / 首滑 AOT 编译，避免首次动画靠 JIT）
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")

@@ -1,11 +1,18 @@
 package io.github.roc9579.biliflow.ui.feed
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.TextureView
+import android.view.View
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -58,6 +65,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -137,6 +146,8 @@ import io.github.roc9579.biliflow.ui.components.AppIcons
 import io.github.roc9579.biliflow.ui.components.FrameThumbnailLoader
 import io.github.roc9579.biliflow.ui.components.DanmakuLayer
 import io.github.roc9579.biliflow.ui.components.LiquidGlassSurface
+import io.github.roc9579.biliflow.ui.components.LocalGlassReduced
+import io.github.roc9579.biliflow.ui.components.LikeBurst
 import io.github.roc9579.biliflow.ui.components.LoadingDots
 import io.github.roc9579.biliflow.ui.components.VideoPlaceholder
 import io.github.roc9579.biliflow.ui.components.VideoProgressBar
@@ -157,6 +168,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import org.koin.compose.koinInject
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -281,6 +294,8 @@ fun FeedScreen(
     var sourceDragDir by remember { mutableIntStateOf(0) }
     var sourceDragProgress by remember { mutableFloatStateOf(0f) }
     var sourceDragSwitching by remember { mutableStateOf(false) }
+    /** P2-6 双击爆心触发时间戳（只让 LikeBurst 局部重组，不波及根作用域） */
+    var likeBurstAt by remember { mutableLongStateOf(0L) }
     /** 松手瞬间的水平速度（px/s）与轨道宽度：交接给切源弹簧作初速度，跟手不「先停再动」 */
     var sourceDragVelocity by remember { mutableFloatStateOf(0f) }
     var sourceDragWidthPx by remember { mutableFloatStateOf(0f) }
@@ -290,8 +305,20 @@ fun FeedScreen(
     var showOutgoingBackdrop by remember { mutableStateOf(false) }
     var feedLoadedOnce by remember { mutableStateOf(false) }
     var outgoingVideo by remember { mutableStateOf<VideoItem?>(null) }
-    /** 播放器槽位各自的 TextureView（槽位固定绑定，角色互换不换视图）；抓帧时取当前主槽位那一个 */
-    val slotTextures = remember { arrayOfNulls<TextureView>(controller.slotCount) }
+    /** 播放器槽位各自的画面 View（API34+ SurfaceView，低版本 TextureView；角色互换不换视图） */
+    val slotSurfaces = remember { arrayOfNulls<View>(controller.slotCount) }
+    // API34+ 使用 SurfaceView + PixelCopy；回调线程固定在后台，避免主线程等 GPU 读回
+    val useSurfaceVideo = remember { Build.VERSION.SDK_INT >= 34 }
+    val pixelCopyHandler = remember {
+        if (useSurfaceVideo) {
+            val thread = HandlerThread("biliflow-pixelcopy", android.os.Process.THREAD_PRIORITY_BACKGROUND)
+                .apply { start() }
+            Pair(thread, Handler(thread.looper))
+        } else null
+    }
+    DisposableEffect(pixelCopyHandler) {
+        onDispose { pixelCopyHandler?.first?.quitSafely() }
+    }
     /** 切换瞬间冻结的旧视频帧（不依赖网络封面，避免重新加载造成黑帧） */
     var outgoingFrame by remember { mutableStateOf<ImageBitmap?>(null) }
     /** 来源切换期间新页使用虚化氛围占位（避免闪清晰大图）；竖向滑动切条则直接显示封面 / 冻结帧 */
@@ -425,7 +452,7 @@ fun FeedScreen(
         // 避免裸 MediaMetadataRetriever 在 CDN 上长时间卡住预取协程（曾导致切源预取被拖慢数秒）
         val loader = FrameThumbnailLoader(url)
         val bitmap = try {
-            withTimeoutOrNull(3_000L) { loader.frameAt(0L, 180, exact = false) }
+            withTimeoutOrNull(2_600L) { loader.frameAt(0L, 180, exact = false) }
         } finally {
             loader.release()
         }
@@ -449,20 +476,49 @@ fun FeedScreen(
     suspend fun captureCurrentFrame(): ImageBitmap? {
         val tuning = controller.tuning
         if (!tuning.captureFrames) return null
-        val texture = slotTextures.getOrNull(controller.currentMainSlot) ?: return null
-        if (!texture.isAvailable || texture.width <= 0 || texture.height <= 0) return null
-        val srcWidth = texture.width
-        val srcHeight = texture.height
+        val surface = slotSurfaces.getOrNull(controller.currentMainSlot) ?: return null
+        val srcWidth = surface.width
+        val srcHeight = surface.height
+        if (srcWidth <= 0 || srcHeight <= 0) return null
         val start = android.os.SystemClock.uptimeMillis()
-        // 120ms 超时保护：极端情况下读回阻塞就放弃本帧（返回 null 由降采样封面兜底），
+        val frameWidth = (srcWidth / tuning.freezeFrameDivisor).coerceAtLeast(1)
+        val frameHeight = (srcHeight / tuning.freezeFrameDivisor).coerceAtLeast(1)
+        // 150ms 超时保护：极端情况下读回阻塞就放弃本帧（返回 null 由降采样封面兜底），
         // 不拖慢切来源 / 抽屉等转场；后台线程上的读回自行结束，不会触碰主 Player。
-        val frame = withTimeoutOrNull(120L) {
+        val frame = withTimeoutOrNull(150L) {
             withContext(Dispatchers.Default) {
                 runCatching {
-                    val frameWidth = (srcWidth / tuning.freezeFrameDivisor).coerceAtLeast(1)
-                    val frameHeight = (srcHeight / tuning.freezeFrameDivisor).coerceAtLeast(1)
-                    val bitmap = texture.getBitmap(frameWidth, frameHeight) ?: return@runCatching null
-                    // TextureView 在硬件视频层尚未就绪 / 刚切页时可能返回全黑位图：
+                    val bitmap = when (surface) {
+                        is TextureView -> {
+                            if (!surface.isAvailable) return@runCatching null
+                            surface.getBitmap(frameWidth, frameHeight) ?: return@runCatching null
+                        }
+                        is SurfaceView -> {
+                            val sv: SurfaceView = surface
+                            val copyHandler: Handler = pixelCopyHandler?.second ?: return@runCatching null
+                            val dst = Bitmap.createBitmap(frameWidth, frameHeight, Bitmap.Config.ARGB_8888)
+                            // PixelCopy.request(SurfaceView) 从主线程发起（非阻塞），回调落在后台 HandlerThread
+                            val result = withContext(Dispatchers.Main) {
+                                suspendCoroutine<Int> { cont ->
+                                    val listener = PixelCopy.OnPixelCopyFinishedListener { code ->
+                                        cont.resume(code)
+                                    }
+                                    try {
+                                        PixelCopy.request(sv, dst, listener, copyHandler)
+                                    } catch (_: Throwable) {
+                                        cont.resume(PixelCopy.ERROR_UNKNOWN)
+                                    }
+                                }
+                            }
+                            if (result != PixelCopy.SUCCESS) {
+                                dst.recycle()
+                                return@runCatching null
+                            }
+                            dst
+                        }
+                        else -> return@runCatching null
+                    }
+                    // 视频层尚未就绪 / 刚切页时可能返回全黑位图：
                     // 抽样检测整体亮度，全黑就当作抓帧失败，改用已预取的降采样封面兜底，避免黑底
                     var luminance = 0L
                     var samples = 0
@@ -486,8 +542,8 @@ fun FeedScreen(
         }
         Log.d(
             TAG_PERF,
-            "captureFrame ok=${frame != null} size=${srcWidth / tuning.freezeFrameDivisor}x" +
-                "${srcHeight / tuning.freezeFrameDivisor} costMs=${android.os.SystemClock.uptimeMillis() - start} " +
+            "captureFrame ok=${frame != null} kind=${surface.javaClass.simpleName} " +
+                "size=${frameWidth}x${frameHeight} costMs=${android.os.SystemClock.uptimeMillis() - start} " +
                 "tier=${tuning.tier.label} thread=Default"
         )
         return frame
@@ -1907,6 +1963,19 @@ fun FeedScreen(
         }
         // 登记预载请求（只记录意图）：由 PlayerController 按设备分级上限与缓冲门控决定实际启动路数
         controller.preloadVideos(requests)
+
+        // P1-6 首帧占位全覆盖：page+1、page+2 后台抓 360px 级首帧（两路并发、2.6s 超时），
+        // 让竖滑落定瞬间即使预览槽位尚未出帧也有真实首帧图，不再退回深色渐变空窗
+        if (controller.tuning.captureFrames) {
+            val nextTwo = listOfNotNull(
+                feedItems.getOrNull(currentPage + 1),
+                feedItems.getOrNull(currentPage + 2)
+            )
+            for (video in nextTwo) {
+                val streams = prefetchCache[video.id] ?: prefetched[video.id] ?: continue
+                launch { grabFirstFrame(video, streams) }
+            }
+        }
     }
 
     // 预取当前页前后几条视频的降采样封面到 Coil 内存缓存（低端按 prefetchCoverLimit 截断）：
@@ -2198,6 +2267,7 @@ fun FeedScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     else -> Unit
                 }
+                if (action == GestureAction.OpenComments) likeBurstAt = SystemClock.uptimeMillis()
                 vm.onGestureAction(action, currentVideo)
             },
             onLongPressStart = {
@@ -2398,9 +2468,11 @@ fun FeedScreen(
                                     }
                                 }
                             }
-                            // 主角色无画面时不铺黑底：透出下层旧页底图（切源过渡），有画面才恢复黑底
+                            // SurfaceView 由 HWC 独立合成在 View 层级之下，任何实心背景都会盖住视频；
+                            // TextureView 模式仍保留「主角色无画面时不铺黑底」的旧语义
                             .background(
-                                if (isMainRole && !mainLayerHasFrame) Color.Transparent else Color.Black
+                                if (useSurfaceVideo || (isMainRole && !mainLayerHasFrame))
+                                    Color.Transparent else Color.Black
                             )
                     ) {
                         Box(
@@ -2432,7 +2504,7 @@ fun FeedScreen(
                                             // 由占位或下层旧页底图兜底
                                             alpha = if (slotReady) 1f else 0f
                                         },
-                                    onTextureView = { tv -> slotTextures[slot] = tv }
+                                    onSurfaceView = { view -> slotSurfaces[slot] = view }
                                 )
                                 if (isMainRole && !mainReadyForLayer) {
                                     val resumeFrame = currentVideo?.let { lastFrames[it.id] ?: firstFrames[it.id] }
@@ -2521,6 +2593,7 @@ fun FeedScreen(
             val previewCoversPage = page == previewPage && previewVideo?.id != null &&
                 previewFirstFrame && controller.previewVideoId == previewVideo?.id
             val hidesContent = isVisualPage || previewCoversPage
+            CompositionLocalProvider(LocalGlassReduced provides !isVisualPage) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -3156,6 +3229,9 @@ fun FeedScreen(
                     onFinePreviewPosition = { ms ->
                         if (isVisualPage) controller.seekTo(ms)
                     },
+                    onScrubbingChange = { active ->
+                        if (isVisualPage) controller.setScrubbingMode(active)
+                    },
                     // 与顶栏、右侧栏、文案共用同一横向基准：左顶点与文案左缘、
                     // 时间右缘与右侧按钮圆右缘分别对齐
                     horizontalPadding = sidePadding,
@@ -3166,6 +3242,7 @@ fun FeedScreen(
                         // 与屏幕最下方留出一段区域（抖音式），避开系统手势区
                         .padding(bottom = h * 0.030f)
                 )
+            }
             }
         }
 
@@ -3256,6 +3333,9 @@ fun FeedScreen(
                 }
             }
         }
+
+        // P2-6 双击爆心：仅图形层缩放 / 透明度动画，不拦截点击
+        LikeBurst(likeBurstAt, modifier = Modifier.fillMaxSize())
 
         // 空列表（如账号历史 / 稍后再看为空）时给出明确提示，避免整屏纯黑无反馈
         if (feedItems.isEmpty() && !isLoading) {

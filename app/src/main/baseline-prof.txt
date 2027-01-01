@@ -1,0 +1,26 @@
+# Baseline Profile (v0.31.0 / P1-7)
+# 覆盖冷启动、首进刷流、竖滑 / 切源 / 面板动画的关键路径；
+# 后续可用 Macrobenchmark 生成更精细的方法级规则替换本文件。
+Lio/github/roc9579/biliflow/BiliFlowApplication;
+Lio/github/roc9579/biliflow/MainActivity;
+Lio/github/roc9579/biliflow/di/AppModule;
+Lio/github/roc9579/biliflow/data/remote/CredentialStore;
+Lio/github/roc9579/biliflow/data/remote/BiliApiClient;
+Lio/github/roc9579/biliflow/data/BiliFeedRepository;
+Lio/github/roc9579/biliflow/player/PlayerController;
+Lio/github/roc9579/biliflow/player/PlaybackService;
+Lio/github/roc9579/biliflow/player/VideoPlayer;
+Lio/github/roc9579/biliflow/player/PlaybackTuning;
+Lio/github/roc9579/biliflow/ui/feed/FeedScreen;
+Lio/github/roc9579/biliflow/ui/feed/FeedScreenKt;
+Lio/github/roc9579/biliflow/ui/feed/FeedViewModel;
+Lio/github/roc9579/biliflow/ui/feed/VideoSheet;
+Lio/github/roc9579/biliflow/ui/feed/VideoSheetKt;
+Lio/github/roc9579/biliflow/ui/components/LiquidGlass;
+Lio/github/roc9579/biliflow/ui/components/LiquidGlassKt;
+Lio/github/roc9579/biliflow/ui/components/VideoProgressBar;
+Lio/github/roc9579/biliflow/ui/components/VideoProgressBarKt;
+Lio/github/roc9579/biliflow/ui/components/DanmakuLayer;
+Lio/github/roc9579/biliflow/ui/components/DanmakuLayerKt;
+Lio/github/roc9579/biliflow/ui/theme/IosMotion;
+Lio/github/roc9579/biliflow/ui/theme/IosMotionKt;

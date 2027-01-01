@@ -13,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.view.WindowCompat
 import io.github.roc9579.biliflow.data.SettingsStore
+import io.github.roc9579.biliflow.player.FrameMetricsMonitor
 import io.github.roc9579.biliflow.player.PlaybackService
 import io.github.roc9579.biliflow.player.PlayerController
 import io.github.roc9579.biliflow.ui.feed.FeedScreen
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity(), KoinComponent {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        FrameMetricsMonitor.install(this)
         // 系统媒体会话 / 前台通知：服务与 App 共享同一个全局播放器
         startService(Intent(this, PlaybackService::class.java))
         setContent {
@@ -37,6 +39,11 @@ class MainActivity : ComponentActivity(), KoinComponent {
                 FeedScreen(pipMode = pipMode.value)
             }
         }
+    }
+
+    override fun onDestroy() {
+        FrameMetricsMonitor.uninstall(this)
+        super.onDestroy()
     }
 
     /** 离开前台立即暂停：后台播放默认关闭，只有用户在设置中主动开启或处于小窗时才允许继续。 */

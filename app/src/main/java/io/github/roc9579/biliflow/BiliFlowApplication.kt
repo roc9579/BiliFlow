@@ -7,9 +7,14 @@ import coil3.SingletonImageLoader
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import io.github.roc9579.biliflow.data.remote.BiliApiClient
 import io.github.roc9579.biliflow.data.remote.BiliEndpoints
+import io.github.roc9579.biliflow.data.remote.CredentialStore
 import io.github.roc9579.biliflow.di.appModule
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import org.koin.android.ext.koin.androidContext
+import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
 
 class BiliFlowApplication : Application(), SingletonImageLoader.Factory {
@@ -18,6 +23,12 @@ class BiliFlowApplication : Application(), SingletonImageLoader.Factory {
         startKoin {
             androidContext(this@BiliFlowApplication)
             modules(appModule)
+        }
+        // P0-5 / P1-8：App 启动即后台预热凭据解密缓存与 5 个 ExoPlayer + SimpleCache，
+        // 让 Koin 单例解析、播放器构造与磁盘缓存建库都不占用首屏 / 首滑的主线程帧预算。
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { GlobalContext.get().get<CredentialStore>() }
+            runCatching { GlobalContext.get().get<io.github.roc9579.biliflow.player.PlayerController>() }
         }
     }
 
