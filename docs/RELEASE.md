@@ -23,7 +23,9 @@ git push origin v0.28.0
 
 ## 2. 发布签名密钥（GitHub Secrets）
 
-签名密钥不入库。在仓库 **Settings → Secrets and variables → Actions → New repository secret** 添加以下 4 个机密：
+签名密钥不入库。**本机构建**：在 `local.properties`（不入库）中配置 `biliflow.storeFile` / `biliflow.storePassword` / `biliflow.keyAlias` / `biliflow.keyPassword` 四项即可与 CI 同签名（构建脚本优先读 local.properties，缺失时回退环境变量）。
+
+在仓库 **Settings → Secrets and variables → Actions → New repository secret** 添加以下 4 个机密：
 
 | Secret 名称 | 填写内容 |
 | --- | --- |

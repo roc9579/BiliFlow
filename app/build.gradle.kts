@@ -1,3 +1,5 @@
+import java.util.Properties
+
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -19,17 +21,26 @@ android {
         versionName = "0.29.0"
     }
 
-    // 发布签名密钥通过环境变量注入（GitHub Actions 从仓库 Secrets 读取），密钥不入库；
-    // 本机开发构建不设置这些变量时行为不变（release 保持未签名，debug 用默认调试签名）。
+    // 发布签名密钥优先从 local.properties 读取（本机开发构建与 CI 同签名，该文件不入库）；
+    // GitHub Actions 从仓库 Secrets 写入环境变量（BILIFLOW_KEYSTORE_*）注入，密钥不入库。
+    // 两者都未配置时行为不变（release 保持未签名，debug 用默认调试签名）。
     signingConfigs {
         create("release") {
-            val keystorePath = System.getenv("BILIFLOW_KEYSTORE_PATH")
+            val localProps = Properties().apply {
+                val f = rootProject.file("local.properties")
+                if (f.exists()) f.inputStream().use { load(it) }
+            }
+            val keystorePath = localProps.getProperty("biliflow.storeFile")
+                ?: System.getenv("BILIFLOW_KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
-                val storePass = System.getenv("BILIFLOW_KEYSTORE_PASSWORD")
+                val storePass = localProps.getProperty("biliflow.storePassword")
+                    ?: System.getenv("BILIFLOW_KEYSTORE_PASSWORD")
                 storeFile = file(keystorePath)
                 storePassword = storePass
-                keyAlias = System.getenv("BILIFLOW_KEY_ALIAS")
-                keyPassword = System.getenv("BILIFLOW_KEY_PASSWORD") ?: storePass
+                keyAlias = localProps.getProperty("biliflow.keyAlias")
+                    ?: System.getenv("BILIFLOW_KEY_ALIAS")
+                keyPassword = localProps.getProperty("biliflow.keyPassword")
+                    ?: System.getenv("BILIFLOW_KEY_PASSWORD") ?: storePass
             }
         }
     }
@@ -38,7 +49,12 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            val keystorePath = System.getenv("BILIFLOW_KEYSTORE_PATH")
+            val localProps = Properties().apply {
+                val f = rootProject.file("local.properties")
+                if (f.exists()) f.inputStream().use { load(it) }
+            }
+            val keystorePath = localProps.getProperty("biliflow.storeFile")
+                ?: System.getenv("BILIFLOW_KEYSTORE_PATH")
             if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
                 signingConfig = signingConfigs.getByName("release")
             }
