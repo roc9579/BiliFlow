@@ -17,6 +17,7 @@ import io.github.roc9579.biliflow.data.model.QualityOption
 import io.github.roc9579.biliflow.data.model.SearchAuthor
 import io.github.roc9579.biliflow.data.model.SearchResult
 import io.github.roc9579.biliflow.data.model.VideoItem
+import io.github.roc9579.biliflow.data.remote.AppApiSigner
 import io.github.roc9579.biliflow.data.remote.BiliApiClient
 import io.github.roc9579.biliflow.data.remote.BiliApiException
 import io.github.roc9579.biliflow.data.remote.BiliEndpoints
@@ -73,12 +74,20 @@ class BiliFeedRepository(
     }
 
     /**
-     * 推荐流（v0.36.0）：优先走官方 App 首页推荐接口 /x/v2/feed/index，
-     * 返回内容与官方 App 同一套推荐分发（带 track_id，可用于负反馈与心跳归因）；
-     * 接口异常或全部卡片被过滤时回退 Web 端推荐流，保证刷流不中断。
+     * 推荐流（v0.37.0 对齐官方 App）：
+     * - HD 扫码登录（持有 App access_key）或未登录：走官方 App 首页推荐 `/x/v2/feed/index`
+     *   （HD 客户端 profile + access_key；未登录时为游客推荐，内容与官方 App 同一套分发）；
+     * - 仅 Web Cookie 登录（旧登录 / 导入 Cookie，没有 access_key）：退回带 Cookie 的 Web 推荐流。
+     *   实测 Web 会话无法自动换 access_key（TV confirm 返回 -101）；匿名 App 推荐与账号无关，
+     *   会让推荐"像随机"，所以此时用登录态 Web 推荐（按账号画像）而不是匿名 App 推荐；
+     * - 接口异常或全部卡片被过滤时回退 Web 端推荐流，保证刷流不中断。
      */
     private suspend fun recommend(page: Int, pageSize: Int): List<VideoItem> {
         if (page <= 1) appFeedCursor = null
+        if (credentials.isLoggedIn && !credentials.hasValidAccessKey()) {
+            AppLog.d(TAG, "recommend via web rcmd (logged in without app access_key)")
+            return webRecommend(pageSize)
+        }
         val appItems = try {
             appRecommend(pageSize)
         } catch (e: Exception) {
@@ -86,7 +95,11 @@ class BiliFeedRepository(
             null
         }
         if (!appItems.isNullOrEmpty()) {
-            AppLog.d(TAG, "app feed ok n=${appItems.size} track=${appItems.first().trackId.isNotEmpty()}")
+            AppLog.d(
+                TAG,
+                "app feed ok n=${appItems.size} track=${appItems.first().trackId.isNotEmpty()} " +
+                    "personalized=${credentials.hasValidAccessKey()}"
+            )
             return appItems
         }
         AppLog.d(TAG, "app feed empty, fallback to web rcmd")
@@ -133,52 +146,67 @@ class BiliFeedRepository(
     private val appAvatarScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
-     * App 首页推荐：每批 10 条，按官方返回的 idx 游标翻页；循环补足到一页数量。
+     * App 首页推荐（HD 客户端 profile，v0.37.0）：每批 10 条，按官方返回的 idx 游标翻页；
+     * 循环补足到一页数量。参数集、请求头与官方 HD 客户端（android_hd / build 2001100）对齐；
+     * 携带 HD 扫码登录下发的 access_key 时才返回账号个性化内容。
      * 过滤横幅 / 直播 / 番剧等非 av 卡片，只把普通视频卡片转成刷流条目。
      */
     private suspend fun appRecommend(pageSize: Int): List<VideoItem> {
         buvid.ensure()
+        val accessKey = credentials.accessKey().takeIf { credentials.accessKey().isNotEmpty() && credentials.hasValidAccessKey() }
+        val mid = credentials.mid()
         val result = ArrayList<VideoItem>(pageSize)
         var attempts = 0
+        var pageMeta = ""
         while (result.size < pageSize && attempts < APP_FEED_MAX_REQUESTS) {
             attempts += 1
             val fresh = appFeedCursor == null
-            val nowSec = System.currentTimeMillis() / 1000L
             val params = buildMap {
                 put("build", APP_BUILD)
-                put("mobi_app", "android")
+                put("mobi_app", "android_hd")
                 put("platform", "android")
-                put("device_name", APP_DEVICE_NAME)
-                put("device_type", "0")
-                put("network", "wifi")
-                put("buvid", credentials.buvid3())
-                put("c_locale", "zh-Hans_CN")
-                put("s_locale", "zh-Hans_CN")
-                put("login_event", "0")
-                put("open_event", if (fresh) "cold" else "")
-                put("pull", if (fresh) "true" else "false")
-                put("idx", appFeedCursor ?: "0")
+                put("c_locale", "zh_CN")
+                put("s_locale", "zh_CN")
+                put("splash_id", "")
+                put("channel", "master")
                 put("column", "2")
-                put("autoplay_card", "11")
-                put("fnval", "16")
+                put("device", "pad")
+                put("device_name", "android_hd")
+                put("device_type", "0")
+                put("disable_rcmd", "0")
+                put("flush", if (fresh) "0" else "8")
+                put("idx", appFeedCursor ?: "0")
+                put("pull", if (fresh) "true" else "false")
+                put("fnval", "976")
                 put("fnver", "0")
+                put("force_host", "2")
                 put("fourk", "1")
+                put("guidance", "0")
+                put("https_url_req", "1")
+                put("network", "wifi")
+                put("player_net", "1")
                 put("qn", "32")
                 put("recsys_mode", "0")
-                put("disable_rcmd", "0")
-                put("auto_refresh_state", "1")
-                put("column_timestamp", nowSec.toString())
-                put("flush", "6")
-                put("interest_id", "0")
-                put("old_pegasus", "1")
-                put("player_net", "1")
-                put("https_url_req", "0")
-                put("inline_danmaku", "2")
-                put("inline_sound", "1")
-                put("channel", "master")
+                put("voice_balance", "0")
+                put("statistics", AppApiSigner.APP_STATISTICS)
+                if (!accessKey.isNullOrEmpty()) put("access_key", accessKey)
             }
-            val json = api.getAppSigned(BiliEndpoints.APP_FEED_INDEX, params)
-            val items = json.optJSONObject("data")?.optJSONArray("items") ?: break
+            val extraHeaders = buildMap {
+                put("x-bili-aurora-zone", "sh001")
+                put("x-bili-aurora-eid", if (mid > 0L) auroraEid(mid.toString()) else "")
+                put("session_id", appSessionId)
+                val trace = randomHex(24)
+                put("x-bili-trace-id", "${trace.substring(0, 16)}:${trace.substring(16, 24)}:0:0")
+                if (mid > 0L) put("x-bili-mid", mid.toString())
+            }
+            val json = api.getAppSigned(BiliEndpoints.APP_FEED_INDEX, params, extraHeaders)
+            val data = json.optJSONObject("data")
+            val items = data?.optJSONArray("items") ?: break
+            if (pageMeta.isEmpty()) {
+                val banner = data.optJSONArray("banner_item")?.length() ?: 0
+                pageMeta = "banner=$banner respMid=${data.optLong("mid")} " +
+                    "keys=${data.keys().asSequence().joinToString(",")}"
+            }
             if (items.length() == 0) {
                 appFeedCursor = null
                 break
@@ -192,7 +220,33 @@ class BiliFeedRepository(
             appFeedCursor = lastIdx
             if (lastIdx == null) break
         }
-        return fillAppAvatars(result.distinctBy { it.id })
+        val page = fillAppAvatars(result.distinctBy { it.id })
+        if (page.isNotEmpty()) {
+            AppLog.d(TAG, "app feed page n=${page.size} accessKey=${!accessKey.isNullOrEmpty()} $pageMeta")
+        }
+        return page
+    }
+
+    /** 每进程固定一个 App 会话 ID；trace-id 每请求随机生成（与官方客户端会话头的格式一致）。 */
+    private val appSessionId: String = randomHex(32)
+
+    private fun randomHex(length: Int): String {
+        val bytes = ByteArray((length + 1) / 2)
+        java.security.SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }.take(length)
+    }
+
+    /**
+     * HD 客户端账号标识头 x-bili-aurora-eid：mid 字符串逐字符与固定掩码异或后 Base64（无填充），
+     * 仅作为当前登录账号的客户端标识（与社区开源的 HD 客户端实现一致），不含设备指纹。
+     */
+    private fun auroraEid(mid: String): String {
+        val mask = "ad1va46a7lza"
+        val bytes = ByteArray(mid.length)
+        for (i in mid.indices) {
+            bytes[i] = (mid[i].code xor mask[i % mask.length].code).toByte()
+        }
+        return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP).replace("=", "")
     }
 
     /**
@@ -257,6 +311,11 @@ class BiliFeedRepository(
     /** App 推荐卡片 → 刷流条目：只取卡片字段，缺失的计数保持 0（进入播放页后由 view 接口补齐）。 */
     private fun JSONObject.toAppFeedVideoItem(): VideoItem? {
         if (optString("goto") != "av") return null
+        // 官方 HD 推荐流会混入广告 / 不可播卡片：与社区实现一致跳过（card_goto=ad_* / ad_info / can_play!=1）
+        val cardGoto = optString("card_goto")
+        if (cardGoto == "ad_av" || cardGoto == "ad_web_s") return null
+        if (optJSONObject("ad_info") != null) return null
+        if (optInt("can_play", 1) != 1) return null
         val player = optJSONObject("player_args")
         val args = optJSONObject("args")
         val aid = optLong("param").takeIf { it > 0L }
@@ -1110,14 +1169,45 @@ class BiliFeedRepository(
     }
 
     /**
-     * 官方推荐「不感兴趣」负样本（v0.36.0）：与 Web 首页同款 feedback/dislike 接口，
-     * 字段对齐官方脚本（app_id=100 / platform=5 / spmid / goto / id=aid / 作者 mid / track_id / reason_id）。
+     * 官方推荐「不感兴趣」负样本（v0.37.0 对齐 App）：
+     * - 持有 App access_key 且条目带 track_id（来自 HD 推荐流）时，调用 App 端 `x/feed/dislike`
+     *   （与官方 App 卡片「不感兴趣」同一套反馈；参数对齐官方 HD 客户端：id=aid / goto=av /
+     *   build=1 / mobi_app=android / reason_id），直接作用于 App 推荐画像；
+     * - 否则回退 Web 端 `feedback/dislike`（登录态 Web 推荐流语境）。
      * 需要登录；失败静默返回 false，本地过滤仍然生效。
      */
     override suspend fun dislike(video: VideoItem, reasonId: Int): Boolean {
         if (!credentials.isLoggedIn) return false
         val aid = archiveAid(video)
         if (aid <= 0L) return false
+        val accessKey = credentials.accessKey().takeIf { credentials.accessKey().isNotEmpty() && credentials.hasValidAccessKey() }
+        if (!accessKey.isNullOrEmpty() && video.trackId.isNotEmpty()) {
+            val appReported = try {
+                val mid = credentials.mid()
+                val extra = buildMap {
+                    put("x-bili-aurora-zone", "sh001")
+                    if (mid > 0L) put("x-bili-mid", mid.toString())
+                }
+                api.getAppSigned(
+                    BiliEndpoints.APP_FEED_DISLIKE,
+                    mapOf(
+                        "access_key" to accessKey,
+                        "id" to aid.toString(),
+                        "goto" to "av",
+                        "build" to "1",
+                        "mobi_app" to "android",
+                        "reason_id" to reasonId.toString()
+                    ),
+                    extra
+                )
+                AppLog.d(TAG, "dislike app reported aid=$aid reason=$reasonId")
+                true
+            } catch (e: Exception) {
+                AppLog.w(TAG, "dislike app report failed aid=$aid: ${e.message}")
+                false
+            }
+            if (appReported) return true
+        }
         return try {
             api.postForm(BiliEndpoints.FEEDBACK_DISLIKE, mapOf(
                 "app_id" to "100",
@@ -1486,9 +1576,8 @@ class BiliFeedRepository(
 
     private companion object {
         const val TAG = "BiliFlowFeed"
-        /** 官方 Android 客户端版本号（8.49.0）与设备名：仅作为请求参数，不伪造指纹。 */
-        const val APP_BUILD = "8490300"
-        const val APP_DEVICE_NAME = "Pixel 2 XL"
+        /** 官方 HD 客户端版本号（build 2001100，与 AppApiSigner 的 HD profile 保持一致）。 */
+        const val APP_BUILD = AppApiSigner.APP_BUILD
         /** 一页最多请求次数：App 推荐每批 10 条，过滤非视频卡片后循环补足 pageSize。 */
         const val APP_FEED_MAX_REQUESTS = 4
     }

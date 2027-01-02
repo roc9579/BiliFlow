@@ -20,7 +20,7 @@ val appModule = module {
     single { BiliApiClient(get()) }
     single { WbiSigner(get()) }
     single { BuvidProvider(get(), get()) }
-    single { QrLoginClient(get(), get()) }
+    single { QrLoginClient(get(), get(), get()) }
     single { AccountSession(get(), get()) }
 
     // 第二个参数是 SettingsStore：读取用户播放偏好（预载开关 / 默认清晰度 / 默认音轨等），主 Player 仍全局唯一

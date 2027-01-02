@@ -50,7 +50,8 @@ import org.koin.compose.koinInject
 private enum class LoginMode { QR, COOKIE }
 
 /**
- * 账号面板：扫码登录、Cookie 导入、登录态展示与退出。
+ * 账号面板：扫码登录（官方 HD / App 扫码，同时下发 Web Cookie 与 App access_key）、
+ * Cookie 导入（仅 Web 登录态，不含 App 推荐授权）、登录态展示与退出。
  *
  * 二维码只由官方扫码接口下发的 URL 本地编码；扫码轮询与 Cookie 导入都只走公开路径，
  * 凭据经用户主动授权后写入本机加密存储，不上传、不写入日志、不代登录。
@@ -128,6 +129,10 @@ fun AccountSheet(
                     qrMessage = "二维码已过期，点击刷新重新获取"
                     return@LaunchedEffect
                 }
+                QrStatus.BLOCKED -> {
+                    qrMessage = "登录未完成：需要手机号安全验证，请稍后刷新重试，或改用 Cookie 导入"
+                    return@LaunchedEffect
+                }
                 QrStatus.SCANNED -> qrMessage = "已扫描，请在手机上确认登录"
                 QrStatus.WAITING -> qrMessage = "请使用 B 站 App 扫码"
             }
@@ -184,8 +189,14 @@ fun AccountSheet(
                         )
                     }
                 }
+                val appRecommendReady = remember(profile, session) { session.hasAppRecommendAuth() }
                 Text(
-                    text = "点赞、发表评论与关注流已可用；凭据仅加密保存在本机。",
+                    text = if (appRecommendReady) {
+                        "点赞、评论、关注流与个性化推荐已启用；凭据仅加密保存在本机。"
+                    } else {
+                        "当前登录不含 App 推荐授权（旧版扫码 / Cookie 导入）：推荐会用登录态 Web 推荐。" +
+                            "点下方「切换账号 / 重新登录」重新扫码，即可获得与官方 App 一致的个性化推荐。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -240,6 +251,11 @@ fun AccountSheet(
                             }
                             Text(
                                 text = qrMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "扫码并确认后同时获得登录态与官方 App 推荐授权（access_key）",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

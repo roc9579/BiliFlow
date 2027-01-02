@@ -114,6 +114,37 @@ class CredentialStore(context: Context) {
         if (sessdata.isNotEmpty()) put("SESSDATA", sessdata)
         if (biliJct.isNotEmpty()) put("bili_jct", biliJct)
         if (dedeUserId.isNotEmpty()) put("DedeUserID", dedeUserId)
+        // 账号可能切换：清掉旧的 App 访问令牌，下次推荐流请求按新账号重新换取 access_key
+        clearAppToken()
+    }
+
+    /**
+     * 保存 App 端访问令牌（用本机 Web 登录态通过官方 TV 登录流程换取）：
+     * 官方 App 推荐接口 /x/v2/feed/index 只有带 access_key 才返回个性化内容。
+     */
+    fun saveAppToken(accessKey: String, refreshToken: String, expiresAtSec: Long) {
+        if (accessKey.isNotEmpty()) put("access_key", accessKey)
+        if (refreshToken.isNotEmpty()) put("access_refresh", refreshToken)
+        if (expiresAtSec > 0L) put("access_expires", expiresAtSec.toString())
+    }
+
+    fun accessKey(): String = get("access_key").orEmpty()
+
+    fun accessKeyExpiresAt(): Long = get("access_expires")?.toLongOrNull() ?: 0L
+
+    /** 本地 access_key 是否仍有效（提前 1 小时视为过期，避免临界失效）。 */
+    fun hasValidAccessKey(nowSec: Long = System.currentTimeMillis() / 1000L): Boolean =
+        accessKey().isNotEmpty() && accessKeyExpiresAt() > nowSec + ACCESS_KEY_EXPIRY_SKEW_SEC
+
+    fun clearAppToken() {
+        prefs.edit()
+            .remove("access_key")
+            .remove("access_refresh")
+            .remove("access_expires")
+            .apply()
+        cache.remove("access_key")
+        cache.remove("access_refresh")
+        cache.remove("access_expires")
     }
 
     fun hasBuvid(): Boolean = !get("buvid3").isNullOrEmpty()
@@ -147,6 +178,7 @@ class CredentialStore(context: Context) {
         cache.remove("SESSDATA")
         cache.remove("bili_jct")
         cache.remove("DedeUserID")
+        clearAppToken()
     }
 
     fun clear() {
@@ -157,6 +189,10 @@ class CredentialStore(context: Context) {
     private companion object {
         const val ALIAS = "biliflow_credential_key"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
-        val KNOWN_KEYS = listOf("buvid3", "buvid4", "DedeUserID", "SESSDATA", "bili_jct")
+        val KNOWN_KEYS = listOf(
+            "buvid3", "buvid4", "DedeUserID", "SESSDATA", "bili_jct",
+            "access_key", "access_refresh", "access_expires"
+        )
+        const val ACCESS_KEY_EXPIRY_SKEW_SEC = 3600L
     }
 }

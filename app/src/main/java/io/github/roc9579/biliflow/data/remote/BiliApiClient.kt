@@ -31,15 +31,20 @@ class BiliApiClient(private val credentials: CredentialStore) {
             val builder = request.newBuilder()
             // 显式传入 UA（如 App 端接口）时保留，其余统一使用桌面浏览器 UA
             if (request.header("User-Agent") == null) builder.header("User-Agent", BiliEndpoints.UA)
-            // 默认 Referer/Origin 只施加于 B 站自有域名，避免污染其它来源的请求
-            if (usesBiliHeaders(request.url.host)) {
-                builder.header("Referer", BiliEndpoints.REFERER)
-                    .header("Origin", BiliEndpoints.ORIGIN)
-            }
-            // 显式传入的 Cookie（如导入前校验）优先，未指定时才注入本地凭据
-            if (request.header("Cookie") == null) {
-                val cookie = credentials.cookieHeader()
-                if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
+            // App 端请求（带 app-key 头）：与官方 App 一致，不附加 Web 的 Referer / Origin / Cookie，
+            // 由 App 接口自身参数（access_key、buvid 头）鉴权
+            val isAppRequest = request.header("app-key") != null
+            if (!isAppRequest) {
+                // 默认 Referer/Origin 只施加于 B 站自有域名，避免污染其它来源的请求
+                if (usesBiliHeaders(request.url.host)) {
+                    builder.header("Referer", BiliEndpoints.REFERER)
+                        .header("Origin", BiliEndpoints.ORIGIN)
+                }
+                // 显式传入的 Cookie（如导入前校验）优先，未指定时才注入本地凭据
+                if (request.header("Cookie") == null) {
+                    val cookie = credentials.cookieHeader()
+                    if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
+                }
             }
             chain.proceed(builder.build())
         }
@@ -107,18 +112,61 @@ class BiliApiClient(private val credentials: CredentialStore) {
         requestJson(Request.Builder().url(url).get().build()).also { checkCode(it) }
     }
 
-    /** App 端签名 GET（appkey / ts / sign）：用于官方 App 首页推荐等接口，UA 与官方客户端一致。 */
-    suspend fun getAppSigned(path: String, params: Map<String, String>): JSONObject = withContext(Dispatchers.IO) {
+    /** HD 客户端公共请求头：与官方 android_hd 客户端一致（app-key / env / buvid / HD UA）。 */
+    private fun Request.Builder.hdHeaders(extra: Map<String, String> = emptyMap()): Request.Builder {
+        header("User-Agent", AppApiSigner.APP_UA)
+            .header("app-key", AppApiSigner.APP_KEY_HEADER)
+            .header("env", "prod")
+            .header("Accept", "application/json")
+            .header("referer", "https://www.bilibili.com")
+        credentials.buvid3().takeIf { it.isNotEmpty() }?.let { header("buvid", it) }
+        extra.forEach { (k, v) -> if (v.isNotEmpty()) header(k, v) }
+        return this
+    }
+
+    /**
+     * App 端签名 GET（HD profile，appkey / ts / sign）：用于官方 HD App 首页推荐 / 负反馈等接口。
+     * [extraHeaders]：推荐接口的会话级头（x-bili-mid / session_id / x-bili-trace-id 等）。
+     */
+    suspend fun getAppSigned(
+        path: String,
+        params: Map<String, String>,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): JSONObject = withContext(Dispatchers.IO) {
         val url = (BiliEndpoints.APP + path).toHttpUrl().newBuilder()
             .encodedQuery(AppApiSigner.signedQuery(params))
             .build()
         requestJson(
             Request.Builder()
                 .url(url)
-                .header("User-Agent", AppApiSigner.APP_UA)
+                .hdHeaders(extraHeaders)
                 .get()
                 .build()
         ).also { checkCode(it) }
+    }
+
+    /**
+     * HD 客户端扫码登录（passport-tv-login）：参数签名后以 form 表单 POST。
+     * [unchecked] 为 true 时不把非 0 code 当异常（轮询等待码需由调用方自行处理）。
+     */
+    suspend fun postAppForm(
+        path: String,
+        params: Map<String, String>,
+        base: String = BiliEndpoints.PASSPORT,
+        unchecked: Boolean = false
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val signed = AppApiSigner.signedParams(params)
+        val form = FormBody.Builder().apply {
+            signed.forEach { (k, v) -> add(k, v) }
+        }.build()
+        val request = Request.Builder()
+            .url(base + path)
+            .hdHeaders()
+            .post(form)
+            .build()
+        val json = requestJson(request)
+        if (!unchecked) checkCode(json)
+        json
     }
 
     /** 写操作表单提交（点赞 / 发评论）。 */
@@ -139,22 +187,6 @@ class BiliApiClient(private val credentials: CredentialStore) {
                 response.body?.bytes() ?: ByteArray(0)
             }
         }
-
-    /** 需要读取 Set-Cookie 的 GET（扫码登录轮询）；返回 cookie 头列表 + 响应体。 */
-    suspend fun raw(
-        path: String,
-        params: Map<String, String> = emptyMap(),
-        base: String
-    ): Pair<List<String>, JSONObject> = withContext(Dispatchers.IO) {
-        val url = (base + path).toHttpUrl().newBuilder().apply {
-            params.forEach { (k, v) -> addQueryParameter(k, v) }
-        }.build()
-        client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            val json = try { JSONObject(text) } catch (e: Exception) { JSONObject() }
-            response.headers("Set-Cookie") to json
-        }
-    }
 
     private fun requestJson(request: Request): JSONObject {
         client.newCall(request).execute().use { response ->

@@ -72,6 +72,9 @@ class AccountSession(
 
     fun logout() = credentials.clearLogin()
 
+    /** 是否具备 App 推荐个性化授权（HD 扫码登录下发的 access_key 仍有效）。 */
+    fun hasAppRecommendAuth(): Boolean = credentials.hasValidAccessKey()
+
     private fun String.https(): String =
         if (startsWith("http://")) replaceFirst("http://", "https://") else this
 

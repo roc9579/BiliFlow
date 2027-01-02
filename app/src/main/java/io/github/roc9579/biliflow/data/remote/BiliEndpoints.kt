@@ -12,8 +12,14 @@ object BiliEndpoints {
     const val PASSPORT = "https://passport.bilibili.com"
 
     const val NAV = "/x/web-interface/nav"
-    /** App 首页推荐流：与官方客户端同源，返回卡片带 track_id，需 appkey/ts/sign 签名（AppApiSigner）。 */
+    /** App 首页推荐流（HD 客户端 profile，App 签名）：`access_key` 由 HD 扫码登录下发，带它才返回个性化内容。 */
     const val APP_FEED_INDEX = "/x/v2/feed/index"
+    /** App 首页推荐「不感兴趣」：与官方 App 卡片 three_point 同源，需 access_key。 */
+    const val APP_FEED_DISLIKE = "/x/feed/dislike"
+    /** HD / App 扫码登录：申请 auth_code（`mobi_app=android_hd`，返回二维码 URL）。 */
+    const val APP_QR_AUTH_CODE = "/x/passport-tv-login/qrcode/auth_code"
+    /** HD / App 扫码登录轮询：确认成功后同时返回 access_token（App 凭据）与 cookie_info（Web Cookie）。 */
+    const val APP_QR_POLL = "/x/passport-tv-login/qrcode/poll"
     const val FINGER_SPI = "/x/frontend/finger/spi"
     const val RCMD = "/x/web-interface/wbi/index/top/feed/rcmd"
     const val POPULAR = "/x/web-interface/popular"
@@ -29,8 +35,6 @@ object BiliEndpoints {
     /** Web 播放器正常访问的公开弹幕列表（deflate 压缩 XML），只读、免登录。 */
     const val DM_LIST = "/x/v1/dm/list.so"
     const val DYNAMIC_FEED_ALL = "/x/polymer/web-dynamic/v1/feed/all"
-    const val QR_GENERATE = "/x/passport-login/web/qrcode/generate"
-    const val QR_POLL = "/x/passport-login/web/qrcode/poll"
 
     // 搜索：热搜 / 联想 / 分类结果（均为 Web 端浏览器正常访问的公开路径）
     const val SEARCH_SUGGEST_HOST = "https://s.search.bilibili.com"
