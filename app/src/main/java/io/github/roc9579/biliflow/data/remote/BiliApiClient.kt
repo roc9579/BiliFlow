@@ -4,8 +4,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -167,6 +169,19 @@ class BiliApiClient(private val credentials: CredentialStore) {
         val json = requestJson(request)
         if (!unchecked) checkCode(json)
         json
+    }
+
+    /**
+     * App 端二进制 POST（起播 VV 上报 /x/report/click/android2）：body 为客户端加密后的裸密文，
+     * 带 HD 客户端公共头与 App 签名 query 不参与（协议本身把参数与签名加密在 body 中）。
+     */
+    suspend fun postAppBinary(path: String, body: ByteArray): JSONObject = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(BiliEndpoints.API + path)
+            .hdHeaders()
+            .post(body.toRequestBody("application/octet-stream".toMediaType()))
+            .build()
+        requestJson(request).also { checkCode(it) }
     }
 
     /** 写操作表单提交（点赞 / 发评论）。 */

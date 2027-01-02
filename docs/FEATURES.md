@@ -5,15 +5,15 @@
 ## 刷流
 
 - **沉浸式全屏流**：推荐 / 关注 / 热门沿用官方分发顺序，上下滑整页切换，顶栏与系统级覆盖层留在屏幕层。
-- **推荐对齐官方 App（v0.37.0）**：推荐流走官方 HD App 首页推荐接口（`app.bilibili.com/x/v2/feed/index`，HD 客户端 profile：`android_hd` / build 2001100 / HD 签名与请求头 + `idx` 游标）；登录用官方 HD 扫码，一次同时下发 Web Cookie 与 App `access_key`——带 `access_key` 才返回账号个性化内容（未登录为官方游客推荐）；仅 Web Cookie 登录（旧登录 / Cookie 导入）时退回带 Cookie 的 Web 推荐，不返回匿名 App 推荐。播放时按官方 H5 心跳上报真实播放时长 / 最大进度（首帧、每 15s、暂停 / 续播 / 切走）；「不喜欢」在有 `access_key` 时走 App 端 `x/feed/dislike`（负样本直接进入 App 推荐画像，失败回退 Web 反馈）。以上行为仅登录后上报，未登录自动跳过。
+- **推荐对齐官方 App（v0.38.0）**：推荐流只用官方 App 首页「推荐」面板（`app.bilibili.com/x/v2/feed/index`，HD profile：`android_hd` / build 2001100 / HD 签名与请求头；首屏 `flush=0/pull=true/idx=0`，加载更多用上批首卡 `idx` 锚点；每批约 20 张卡，只过滤广告与不可播卡片，其余全部保留）；登录用官方 HD 扫码，同时下发 Web Cookie 与 App `access_key`；`access_key` 距过期不足 7 天自动用 `refresh_token` 续期（同时刷新 Web Cookie），认证失败强制续期重试。播放行为全部走官方 App 原生链路：起播 VV（`/x/report/click/android2`，加密二进制）、原生心跳（`/x/report/heartbeat/mobile` START 全零 / END 带播放·暂停·倍速加权·总时长）、原生历史（`/x/v2/history/report`，剩 5 秒按看完 `progress=-1`）；「不喜欢」走 App 端 `x/feed/dislike`。以上行为仅登录后上报；仅 Web Cookie 登录时回退 Web 心跳 / 历史。冷启动首帧就绪前显示稳定加载层，不闪占位卡图。
 - **三来源整页切换**：横拖或点顶栏胶囊，滑入的是「视频 + 文案 + 右侧栏都已就绪」的整页（待命槽位预解码 + 角色互换零重载）；每个来源记住停留页与播放进度，切回续播。
 - **秒播**：playUrl 按 `bvid_cid_qn` 缓存 + 预取（感知 URL `deadline` 过期）；共享磁盘缓存（LRU 256MB）；相邻页预览槽位预解码首帧；落定前用冻结帧 / 首帧级占位兜底，不黑屏。
 - **多 CDN 容错**：每条流保留 baseUrl + backupUrl 全部候选（mcdn / mountaintoys 边缘节点垫后），403 / 连接失败 / 读中断流时播放器内自动切到备用节点，不暴露「Source error」；失败重试会重新解析新鲜地址并立刻停掉旧主槽位（声音 / 画面都不残留）。
 
 ## 数据与账号
 
-- 接口：Web 端公开接口（WBI 签名、buvid 指纹、统一请求头）+ 官方 App 端公开 HTTP 接口（HD 扫码登录 / 首页推荐 / 推荐负反馈 / 观看心跳，HD 客户端 profile 签名与请求头，App 请求不携带 Web Cookie）；不破解会员清晰度；接口异常自动降级内置示例视频。
-- 登录：官方 HD 扫码（同时下发 Web Cookie 与 App `access_key`，推荐个性化必需）或 Cookie 导入（仅 Web 登录态，推荐使用带 Cookie 的 Web 推荐）；凭据 Keystore AES-256/GCM 本地加密，过期自动清除引导重登。
+- 接口：Web 端公开接口（WBI 签名、buvid 指纹、统一请求头）+ 官方 App 端公开 HTTP 接口（HD 扫码登录 / 首页推荐 / 推荐负反馈 / 起播 VV / 原生心跳 / 原生历史 / token 续期，HD 客户端 profile 签名与请求头，App 请求不携带 Web Cookie）；不破解会员清晰度；推荐流异常不混入 Web 推荐或离线示例（其它来源可降级）。
+- 登录：官方 HD 扫码（同时下发 Web Cookie 与 App `access_key`，推荐个性化必需；`access_key` 自动用 `refresh_token` 续期并同步刷新 Cookie）或 Cookie 导入（仅 Web 登录态）；凭据 Keystore AES-256/GCM 本地加密，Web 登录态过期自动清除引导重登。
 - 历史 / 稍后再看 / 收藏夹有序卡片页（收藏夹展示全部收藏夹分组：默认收藏夹 + 自建收藏夹，各分组标题下按官方顺序加载并可续拉）；搜索（热搜 / 联想 / 分类结果 / 筛选）；「从哪里来就回哪里去」的返回栈。
 
 ## 互动

@@ -11,11 +11,12 @@ app/src/main/java/io/github/roc9579/biliflow/
 ├── di/AppModule.kt              # 单例装配
 ├── data/
 │   ├── FeedRepository.kt        # 分页仓储接口
-│   ├── BiliFeedRepository.kt    # 官方 Web 公开接口 + HD App 推荐 / 负反馈实现
+│   ├── BiliFeedRepository.kt    # 官方 Web 公开接口 + HD App 推荐 / 负反馈 / 原生行为上报实现
 │   ├── SampleFeedRepository.kt  # 离线示例兜底
 │   ├── SettingsStore.kt         # 本地偏好、搜索历史与预载强度覆盖
 │   ├── model/                   # VideoItem / CommentPage / CustomFeedSpec 等
 │   └── remote/                  # BiliApiClient / BiliEndpoints / WbiSigner / BuvidProvider / AppApiSigner（HD profile）/
+│                                # AppTokenManager（refresh_token 自动续期）/ AppVvReport（VV 加密载荷）/
 │                                # CredentialStore / AccountSession / QrLoginClient（HD 扫码）/ DanmakuXmlParser
 ├── player/
 │   ├── PlayerController.kt      # 固定槽位 ExoPlayer（5 个：主 / 预览 / 保留 / 2 来源待命，角色互换零重载）、共享磁盘缓存与预热、预载池与门控

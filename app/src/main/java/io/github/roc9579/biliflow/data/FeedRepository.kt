@@ -127,8 +127,17 @@ interface FeedRepository {
     /** 分 P / 合集列表。 */
     suspend fun pageList(video: VideoItem): List<PagePart> = emptyList()
 
-    /** 上报观看进度（用于官方历史与续播）；失败静默忽略，不影响播放。 */
-    suspend fun reportHistory(video: VideoItem, progressSec: Long): Boolean = false
+    /**
+     * 上报观看进度（用于官方历史与续播）；失败静默忽略，不影响播放。
+     * 持有 App access_key 时走官方 App 原生表单（剩最后 5 秒按看完上报 progress=-1），
+     * 仅 Web Cookie 时保留 Web csrf 表单。
+     */
+    suspend fun reportHistory(
+        video: VideoItem,
+        progressSec: Long,
+        durationSec: Long = video.durationSec.toLong(),
+        startTsSec: Long = 0L
+    ): Boolean = false
 
     /**
      * 「不感兴趣」：向官方推荐反馈提交负样本（reasonId：1=这个内容，4=不想看此 UP 主），
@@ -154,6 +163,32 @@ interface FeedRepository {
         quality: Int = 0,
         fromSpmid: String = "tm.recommend.0.0",
         spmid: String = "main.videodetail.0.0"
+    ): Boolean = false
+
+    /**
+     * 官方 App 原生起播 VV 点击（`POST /x/report/click/android2`，参数签名后 AES 加密为二进制）。
+     * 仅持有 App access_key 时上报；未登录 / 无 App 令牌静默返回 false。
+     */
+    suspend fun reportAppVvClick(video: VideoItem, quality: Int, session: String): Boolean = false
+
+    /**
+     * 官方 App 原生播放心跳（`POST /x/report/heartbeat/mobile`）：
+     * START 所有累计字段清零；END 带会话累计 played_time / paused_time / actual_played_time（倍速加权）/
+     * total_time / max_play_progress_time / start_ts。仅持有 App access_key 时上报。
+     */
+    suspend fun reportAppWatchHeartbeat(
+        video: VideoItem,
+        isStart: Boolean,
+        playedTimeSec: Long,
+        actualPlayedTimeSec: Long,
+        pausedTimeSec: Long,
+        totalTimeSec: Long,
+        startTsSec: Long,
+        lastProgressSec: Long,
+        maxProgressSec: Long,
+        videoDurationSec: Long,
+        session: String,
+        quality: Int = 0
     ): Boolean = false
 
     /** 「换一批」：把官方推荐流的翻页起点前移，下一页按官方顺序消费新一批内容。 */

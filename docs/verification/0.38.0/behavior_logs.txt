@@ -1,0 +1,21 @@
+v0.38.0 真机日志摘录（OnePlus 8 / Android 13 / versionCode 69）
+
+## 1. refresh_token 实际续期（测试构建临时放宽到期阈值触发一次；成功后已恢复 7 天阈值）
+12:58:40.924 BiliFlowFeed: app token refreshed ttl=15552000s newRefresh=true cookieRefreshed=true
+12:58:41.844 BiliFlowFeed: app feed page n=17 accessKey=true personalized=true batches=1 [raw=20 av=17 cost=919ms]
+
+## 2. 推荐流：只用官方 App 首页推荐（单批返回，过滤广告/不可播卡）
+13:05:49.166 BiliFlowFeed: app feed page n=17 accessKey=true personalized=true batches=1 [raw=20 av=18 cost=871ms] banner=0 respMid=0 keys=config,interest_choose,items
+
+## 3. 冷启动 → 起播 VV → 原生心跳 START → 原生历史 → 暂停 END
+13:05:51.421 BiliFlowFeed: app vv ok aid=117733928932847 cid=44237980797 rpdid=false
+13:05:51.529 BiliFlowFeed: app heartbeat ok START aid=117733928932847 played=0s actual=0s paused=0s total=0s
+13:05:55.280 BiliFlowFeed: history attempt aid=117733928932847 cid=44237980797 progress=4 duration=1252
+13:05:55.363 BiliFlowFeed: app history ok aid=117733928932847 progress=4s duration=1252s
+13:05:55.462 BiliFlowFeed: app heartbeat ok END aid=117733928932847 played=4s actual=4s paused=0s total=4s
+
+## 4. 暂停 → 续播 → 切走（累计播放 / 暂停 / 总时长）
+12:59:01.056 BiliFlowFeed: app heartbeat ok END aid=117846235420245 played=18s actual=18s paused=0s total=18s
+12:59:07.222 BiliFlowFeed: app heartbeat ok END aid=117846235420245 played=21s actual=21s paused=2s total=24s
+12:59:07.255 BiliFlowFeed: app vv ok aid=117879320152629 cid=44938169904 rpdid=false
+12:59:07.416 BiliFlowFeed: app heartbeat ok START aid=117879320152629 played=0s actual=0s paused=0s total=0s

@@ -110,12 +110,12 @@ class CredentialStore(context: Context) {
         if (buvid4.isNotEmpty()) put("buvid4", buvid4)
     }
 
-    fun saveLogin(sessdata: String, biliJct: String, dedeUserId: String) {
+    fun saveLogin(sessdata: String, biliJct: String, dedeUserId: String, clearAppToken: Boolean = true) {
         if (sessdata.isNotEmpty()) put("SESSDATA", sessdata)
         if (biliJct.isNotEmpty()) put("bili_jct", biliJct)
         if (dedeUserId.isNotEmpty()) put("DedeUserID", dedeUserId)
-        // 账号可能切换：清掉旧的 App 访问令牌，下次推荐流请求按新账号重新换取 access_key
-        clearAppToken()
+        // 账号可能切换：清掉旧的 App 访问令牌（refresh_token 续期时保留新令牌，由调用方随后覆盖）
+        if (clearAppToken) clearAppToken()
     }
 
     /**
@@ -130,7 +130,22 @@ class CredentialStore(context: Context) {
 
     fun accessKey(): String = get("access_key").orEmpty()
 
+    /** 自动续期用的 refresh_token（扫码登录下发，随每次续期覆盖为最新值）。 */
+    fun refreshToken(): String = get("access_refresh").orEmpty()
+
     fun accessKeyExpiresAt(): Long = get("access_expires")?.toLongOrNull() ?: 0L
+
+    /** App 行为上报（VV）：设备首次播放时间（秒级，持久化，服务端用于 VV 去重）。 */
+    fun firstPlayTimeSec(nowSec: Long): Long {
+        val existing = get("app_first_play")?.toLongOrNull() ?: 0L
+        if (existing > 0L) return existing
+        put("app_first_play", nowSec.toString())
+        return nowSec
+    }
+
+    /** App VV 上报返回的设备播放 id（rpdid），后续 VV 作为 did 带上。 */
+    fun rpdid(): String = get("app_rpdid").orEmpty()
+    fun saveRpdid(value: String) { if (value.isNotEmpty()) put("app_rpdid", value) }
 
     /** 本地 access_key 是否仍有效（提前 1 小时视为过期，避免临界失效）。 */
     fun hasValidAccessKey(nowSec: Long = System.currentTimeMillis() / 1000L): Boolean =
@@ -191,7 +206,8 @@ class CredentialStore(context: Context) {
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         val KNOWN_KEYS = listOf(
             "buvid3", "buvid4", "DedeUserID", "SESSDATA", "bili_jct",
-            "access_key", "access_refresh", "access_expires"
+            "access_key", "access_refresh", "access_expires",
+            "app_first_play", "app_rpdid"
         )
         const val ACCESS_KEY_EXPIRY_SKEW_SEC = 3600L
     }

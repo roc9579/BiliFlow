@@ -255,6 +255,12 @@ fun FeedScreen(
     // 视觉页（「哪一页由共享视频层负责」）在分页内容 lambda 内计算（见 VerticalPager），
     // 避免在根作用域读取 pagerState.currentPage 导致跨过半页时整屏重组。
     var isLoading by remember { mutableStateOf(false) }
+    /**
+     * 冷启动首屏稳定加载态（v0.38.0）：首条视频首帧真正渲染前，用纯黑 + 加载动画覆盖
+     * 占位封面与半成品文案，避免「刚打开先闪一下封面卡图、再切到视频」的闪屏；
+     * 首帧就绪立即露出视频，最长兜底 5s 后自动放行（弱网 / 失败时仍能看到占位与提示）。
+     */
+    var coldStartHold by remember { mutableStateOf(true) }
     var loadedPage by remember { mutableStateOf(1) }
     var notice by remember { mutableStateOf<String?>(null) }
     // 登录态变化后重建当前流（关注流、点赞状态都依赖凭据）
@@ -704,6 +710,10 @@ fun FeedScreen(
                 showAccountSheet = true
                 if (customFeed == null) source = FeedSource.RECOMMEND
                 else customFeed = null
+            } else if (reset && feedItems.isEmpty() && customFeed == null && source == FeedSource.RECOMMEND) {
+                // 推荐流只用官方 App 首页推荐流（v0.38.0）：接口异常时不混入离线示例 / Web 推荐，
+                // 保留空列表并提示稍后重试，避免看到与官方 App 推荐无关的内容
+                notice = "推荐加载失败，请稍后重试：$message"
             } else if (reset && feedItems.isEmpty()) {
                 activeRepository = fallbackRepository
                 feedItems = fallbackRepository.feed(source, 1)
@@ -1945,6 +1955,14 @@ fun FeedScreen(
     // - 落定页被主播放器接管（mainPageReady）后，预览页前移到下一页，继续为再下一条预解码首帧。
     val mainPageReady = firstFrameReady && controller.firstFrameRendered.value &&
         playbackVideoId == currentVideo?.id
+    // 冷启动首帧就绪后撤下稳定加载层；弱网 / 失败最长 5s 后放行到占位与错误提示
+    LaunchedEffect(mainPageReady) {
+        if (mainPageReady) coldStartHold = false
+    }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(5_000L)
+        coldStartHold = false
+    }
     LaunchedEffect(pagerState) {
         // 所有字段都在 snapshotFlow 内用同一快照读取（不再经 rememberUpdatedState——那会在落定瞬间
         // 读到上一页的 mainReady=true，把 previewPage 提前推进到下一页、抢走刚换上的目标槽位，
@@ -2338,6 +2356,11 @@ fun FeedScreen(
         }
     }
 
+    fun watchPositionSec(): Long = (controller.player.currentPosition / 1000L).coerceAtLeast(0L)
+    fun watchDurationSec(video: VideoItem): Long =
+        if (video.durationSec > 0) video.durationSec.toLong()
+        else (controller.player.duration / 1000L).coerceAtLeast(0L)
+
     // 观看进度：每 10s 保存本地续播位置，并向官方历史接口上报进度；
     // 切条 / 离开当前视频时补报一次，保证「历史记录」与官方历史保持同步（不再维护本地观看记录列表）
     LaunchedEffect(currentVideo?.id) {
@@ -2348,14 +2371,21 @@ fun FeedScreen(
                 val positionMs = controller.player.currentPosition
                 if (positionMs <= 0L) continue
                 if (video.bvid.isNotEmpty()) settings.saveProgress(video.bvid, positionMs)
-                try { activeRepository.reportHistory(video, positionMs / 1000L) } catch (_: Exception) { }
+                try {
+                    activeRepository.reportHistory(
+                        video, positionMs / 1000L, watchDurationSec(video)
+                    )
+                } catch (_: Exception) { }
             }
         } finally {
             val positionMs = controller.player.currentPosition
             if (positionMs > 0L) {
                 if (video.bvid.isNotEmpty()) settings.saveProgress(video.bvid, positionMs)
+                val dur = watchDurationSec(video)
                 withContext(NonCancellable) {
-                    try { activeRepository.reportHistory(video, positionMs / 1000L) } catch (_: Exception) { }
+                    try {
+                        activeRepository.reportHistory(video, positionMs / 1000L, dur)
+                    } catch (_: Exception) { }
                 }
             }
         }
@@ -2368,18 +2398,19 @@ fun FeedScreen(
             val positionMs = controller.player.currentPosition
             if (positionMs > 0L) {
                 if (video.bvid.isNotEmpty()) settings.saveProgress(video.bvid, positionMs)
-                try { activeRepository.reportHistory(video, positionMs / 1000L) } catch (_: Exception) { }
+                try {
+                    activeRepository.reportHistory(
+                        video, positionMs / 1000L, watchDurationSec(video)
+                    )
+                } catch (_: Exception) { }
             }
         }
     }
 
-    // ---------- 观看行为心跳（v0.36.0）----------
-    // 与官方 H5 播放器一致的 /x/report/web/heartbeat：首帧(1) / 每 15s(0) / 暂停(2) / 续播(3) / 切走退出(4)。
-    // 上报真实播放时长与最大进度，让官方推荐画像看到观看信号（未登录时仓库层静默跳过）。
-    fun watchPositionSec(): Long = (controller.player.currentPosition / 1000L).coerceAtLeast(0L)
-    fun watchDurationSec(video: VideoItem): Long =
-        if (video.durationSec > 0) video.durationSec.toLong()
-        else (controller.player.duration / 1000L).coerceAtLeast(0L)
+    // ---------- 观看行为心跳 ----------
+    // App 登录态（持有 access_key）：官方原生 /x/report/heartbeat/mobile（START 全零 / END 累计）
+    //   + 起播 VV /x/report/click/android2（加密二进制）+ App 原生历史 /x/v2/history/report；
+    // 仅 Web 登录态：保留 H5 心跳 /x/report/web/heartbeat（首帧 / 每 15s / 暂停 / 续播 / 退出）。
     suspend fun reportHeartbeat(
         repo: FeedRepository,
         video: VideoItem,
@@ -2400,16 +2431,46 @@ fun FeedScreen(
             )
         } catch (_: Exception) { }
     }
+    suspend fun reportAppHeartbeat(
+        repo: FeedRepository,
+        video: VideoItem,
+        snap: AppPlaybackTracker.Snapshot,
+        durationSec: Long,
+        quality: Int
+    ) {
+        try {
+            repo.reportAppWatchHeartbeat(
+                video = video,
+                isStart = snap.isStart,
+                playedTimeSec = snap.playedTimeSec,
+                actualPlayedTimeSec = snap.actualPlayedTimeSec,
+                pausedTimeSec = snap.pausedTimeSec,
+                totalTimeSec = snap.totalTimeSec,
+                startTsSec = snap.startTsSec,
+                lastProgressSec = snap.lastProgressSec,
+                maxProgressSec = snap.maxProgressSec,
+                videoDurationSec = durationSec,
+                session = snap.sessionId,
+                quality = quality
+            )
+        } catch (_: Exception) { }
+    }
     // 每个视频独立一份会话状态：切换视频后旧 effect 的 finally 仍持有旧 tracker，互不干扰
     val watchTracker = remember(currentVideo?.id) {
         WatchHeartbeatTracker(videoId = currentVideo?.id.orEmpty())
     }
+    val appTracker = remember(currentVideo?.id) {
+        AppPlaybackTracker(videoId = currentVideo?.id.orEmpty())
+    }
     val latestPlayStateForHeartbeat by rememberUpdatedState(playState)
     val latestRepoForHeartbeat by rememberUpdatedState(activeRepository)
-    // 15s 定时心跳 + 切走时退出上报
+    val latestQualityForHeartbeat by rememberUpdatedState(currentQn)
+    val latestSpeedForHeartbeat by rememberUpdatedState(playbackSpeed)
+    // 15s 采样（只更新统计，不额外发请求）+ 切走时退出上报
     LaunchedEffect(currentVideo?.id) {
         val video = currentVideo ?: return@LaunchedEffect
         val tracker = watchTracker
+        val nativeTracker = appTracker
         val repo = latestRepoForHeartbeat
         try {
             while (true) {
@@ -2418,12 +2479,25 @@ fun FeedScreen(
                     tracker.onTick(watchPositionSec())?.let { snap ->
                         reportHeartbeat(repo, video, snap, watchDurationSec(video))
                     }
+                    nativeTracker.onTick(
+                        watchPositionSec(),
+                        System.currentTimeMillis(),
+                        latestSpeedForHeartbeat
+                    )
                 }
             }
         } finally {
+            val nowMs = System.currentTimeMillis()
             tracker.onExit(watchPositionSec())?.let { snap ->
                 withContext(NonCancellable) {
                     reportHeartbeat(repo, video, snap, watchDurationSec(video))
+                }
+            }
+            nativeTracker.onExit(watchPositionSec(), nowMs, latestSpeedForHeartbeat)?.let { snap ->
+                withContext(NonCancellable) {
+                    reportAppHeartbeat(
+                        repo, video, snap, watchDurationSec(video), latestQualityForHeartbeat
+                    )
                 }
             }
         }
@@ -2431,23 +2505,46 @@ fun FeedScreen(
     // 首帧 / 暂停 / 续播：playState 变化即时上报
     LaunchedEffect(playState, currentVideo?.id) {
         val video = currentVideo ?: return@LaunchedEffect
-        val snap = when (playState) {
-            is PlayState.Playing -> watchTracker.onPlaying(
-                watchPositionSec(),
-                System.currentTimeMillis() / 1000L
-            )
-            is PlayState.Paused -> watchTracker.onPaused(watchPositionSec())
-            else -> null
-        }
-        if (snap != null) {
-            val repo = activeRepository
-            val durationSec = watchDurationSec(video)
-            scope.launch { reportHeartbeat(repo, video, snap, durationSec) }
+        val repo = activeRepository
+        val durationSec = watchDurationSec(video)
+        val quality = currentQn
+        val nowMs = System.currentTimeMillis()
+        when (playState) {
+            is PlayState.Playing -> {
+                val webSnap = watchTracker.onPlaying(watchPositionSec(), nowMs / 1000L)
+                if (!appTracker.started) {
+                    val appSnap = appTracker.onFirstPlay(watchPositionSec(), nowMs, playbackSpeed)
+                    if (appSnap != null) {
+                        scope.launch {
+                            // 起播 VV（官方客户端在首帧起播时上报一次）
+                            try { repo.reportAppVvClick(video, quality, appSnap.sessionId) } catch (_: Exception) { }
+                            reportAppHeartbeat(repo, video, appSnap, durationSec, quality)
+                        }
+                    }
+                } else {
+                    // 暂停后恢复：只恢复计时，不重复 VV / START
+                    appTracker.onResume(nowMs, playbackSpeed)
+                }
+                if (webSnap != null) {
+                    scope.launch { reportHeartbeat(repo, video, webSnap, durationSec) }
+                }
+            }
+            is PlayState.Paused -> {
+                val webSnap = watchTracker.onPaused(watchPositionSec())
+                if (webSnap != null) {
+                    scope.launch { reportHeartbeat(repo, video, webSnap, durationSec) }
+                }
+                appTracker.onPause(watchPositionSec(), nowMs, playbackSpeed)?.let { appSnap ->
+                    scope.launch { reportAppHeartbeat(repo, video, appSnap, durationSec, quality) }
+                }
+            }
+            else -> Unit
         }
     }
 
     LaunchedEffect(playbackSpeed) {
         controller.setSpeed(playbackSpeed)
+        appTracker.onSpeedChange(System.currentTimeMillis(), playbackSpeed)
         if (settings.rememberSpeed) settings.lastSpeed = playbackSpeed
     }
 
@@ -3918,6 +4015,17 @@ fun FeedScreen(
         }
         if (feedItems.isEmpty() && isLoading && !feedSwitching) {
             LoadingDots(modifier = Modifier.align(Alignment.Center), dotSize = 8.dp)
+        }
+        // 冷启动稳定加载层：盖住占位封面与半成品信息，首帧就绪直接露出视频（顶栏仍在其上）
+        if (coldStartHold && !pipMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center
+            ) {
+                LoadingDots(dotSize = 8.dp)
+            }
         }
 
         // 4. 顶部 Bar（左菜单 / 中来源切换 / 右搜索）：三个元素等高、垂直居中，

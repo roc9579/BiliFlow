@@ -16,10 +16,18 @@ object BiliEndpoints {
     const val APP_FEED_INDEX = "/x/v2/feed/index"
     /** App 首页推荐「不感兴趣」：与官方 App 卡片 three_point 同源，需 access_key。 */
     const val APP_FEED_DISLIKE = "/x/feed/dislike"
-    /** HD / App 扫码登录：申请 auth_code（`mobi_app=android_hd`，返回二维码 URL）。 */
+    /** App 扫码登录（HD profile）：申请 auth_code（`mobi_app=android_hd`，返回二维码 URL）。 */
     const val APP_QR_AUTH_CODE = "/x/passport-tv-login/qrcode/auth_code"
-    /** HD / App 扫码登录轮询：确认成功后同时返回 access_token（App 凭据）与 cookie_info（Web Cookie）。 */
+    /** App 扫码登录轮询：确认成功后同时返回 access_token（App 凭据）与 cookie_info（Web Cookie）。 */
     const val APP_QR_POLL = "/x/passport-tv-login/qrcode/poll"
+    /** App 端 access_token 自动续期：用 access_key + refresh_token 换新 token 与 Cookie（v0.38.0）。 */
+    const val APP_TOKEN_REFRESH = "/x/passport-login/oauth2/refresh_token"
+    /** 续期备用路径（与主路径同族，社区实测同样可用）。 */
+    const val APP_TOKEN_REFRESH_ALT = "/api/v2/oauth2/refresh_token"
+    /** 官方 App 原生播放行为：起播 VV 点击（AES 加密封装，v0.38.0）。 */
+    const val APP_VV_REPORT = "/x/report/click/android2"
+    /** 官方 App 原生播放心跳：START（全零）/ END（累计播放、暂停与倍速加权时长）。 */
+    const val APP_HEARTBEAT_MOBILE = "/x/report/heartbeat/mobile"
     const val FINGER_SPI = "/x/frontend/finger/spi"
     const val RCMD = "/x/web-interface/wbi/index/top/feed/rcmd"
     const val POPULAR = "/x/web-interface/popular"
